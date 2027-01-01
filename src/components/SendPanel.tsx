@@ -2,82 +2,90 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Peer, { type DataConnection } from 'peerjs';
 import QRCode from 'qrcode';
 import {
-  AlertCircle,
   Check,
-  Copy,
+  FilePlus2,
   FileText,
-  Globe,
-  RefreshCw,
   Send,
   Share2,
+  ShieldCheck,
   Sparkles,
-  Upload,
+  X,
 } from 'lucide-react';
-import {
-  PDF_PRESETS,
-  getFileKind,
-  prepareFileForTransfer,
-  type OptimizeMode,
-  type OptimizeProgress,
-  type OptimizeResult,
-  type PdfPreset,
-} from '../lib/docOptimizer';
-import { shareTextOrUrl } from '../lib/fileSaver';
+import { shareTextOrUrl } from '../lib/fileWriter';
 import {
   buildShareUrl,
   formatBytes,
   formatDuration,
   generateRoomCode,
   getPeerOptions,
-  getPublicWebUrl,
   isNativeApp,
   roomCodeToPeerId,
-  setPublicWebUrl,
 } from '../lib/p2pConfig';
 import {
   CHUNK_SIZE,
+  compressChunk,
+  computeQueueProgress,
+  createSha256Hasher,
   isConnectionOpen,
   isProtocolMessage,
-  sendFileChunks,
-  type FileMetadataMessage,
-  type TransferMetrics,
+  probeLosslessCompression,
+  safeSend,
+  toExactArrayBuffer,
+  waitForBackpressureDrain,
+  type FileEndMessage,
+  type FileStartMessage,
+  type QueueMetaMessage,
+  type TransferProgress,
   type TransferStatus,
 } from '../lib/p2pTransfer';
 
+interface QueuedFile {
+  id: string;
+  file: File;
+}
+
 interface SendPanelProps {
   active: boolean;
+  publicUrl: string;
   onStatusChange: (status: TransferStatus) => void;
 }
 
-export function SendPanel({ active, onStatusChange }: SendPanelProps) {
+export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps) {
   const native = isNativeApp();
 
   const [roomCode, setRoomCode] = useState<string>(() => generateRoomCode());
-  const [publicUrl, setPublicUrl] = useState<string>(() => getPublicWebUrl());
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [copiedTarget, setCopiedTarget] = useState<'code' | 'link' | null>(null);
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
 
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [mode, setMode] = useState<OptimizeMode>('compact');
-  const [pdfPreset, setPdfPreset] = useState<PdfPreset>('balanced');
-  const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
-  const [optProgress, setOptProgress] = useState<OptimizeProgress | null>(null);
-  const [prepared, setPrepared] = useState<OptimizeResult | null>(null);
-  const [optError, setOptError] = useState<string | null>(null);
-
-  const [peerError, setPeerError] = useState<string | null>(null);
+  const [queue, setQueue] = useState<QueuedFile[]>([]);
   const [status, setStatus] = useState<TransferStatus>('waiting');
-  const [metrics, setMetrics] = useState<TransferMetrics | null>(null);
-  const [lastAcked, setLastAcked] = useState<number>(-1);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [progress, setProgress] = useState<TransferProgress | null>(null);
+  const [doneSummary, setDoneSummary] = useState<{
+    files: number;
+    bytes: number;
+    savedBytes: number;
+  } | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
   const peerRef = useRef<Peer | null>(null);
   const connRef = useRef<DataConnection | null>(null);
-  const preparedRef = useRef<OptimizeResult | null>(null);
-  const sendingRef = useRef<boolean>(false);
-  const abortSendRef = useRef<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const peerInitializedRef = useRef<boolean>(false);
+
+  const queueRef = useRef<QueuedFile[]>([]);
+  const queueIdRef = useRef<string>('');
+  const currentFileIndexRef = useRef<number>(0);
+  const priorBytesRef = useRef<number>(0);
+  const totalBytesRef = useRef<number>(0);
+  const startedAtRef = useRef<number>(0);
+  const startQueueBytesRef = useRef<number>(0);
+  const rawBytesSentRef = useRef<number>(0);
+  const wireBytesSentRef = useRef<number>(0);
+  const compressedMapRef = useRef<Map<number, boolean>>(new Map());
+  const abortedRef = useRef<boolean>(false);
+  const transferringRef = useRef<boolean>(false);
+  const sendingFileLoopRef = useRef<boolean>(false);
 
   const shareUrl = buildShareUrl(roomCode, native ? publicUrl : undefined);
 
@@ -90,8 +98,8 @@ export function SendPanel({ active, onStatusChange }: SendPanelProps) {
   );
 
   useEffect(() => {
-    preparedRef.current = prepared;
-  }, [prepared]);
+    queueRef.current = queue;
+  }, [queue]);
 
   // Generate QR code whenever room code or public URL changes
   useEffect(() => {
@@ -99,10 +107,7 @@ export function SendPanel({ active, onStatusChange }: SendPanelProps) {
     QRCode.toDataURL(shareUrl, {
       width: 240,
       margin: 2,
-      color: {
-        dark: '#1C1917',
-        light: '#FFFFFF',
-      },
+      color: { dark: '#1C1917', light: '#FFFFFF' },
       errorCorrectionLevel: 'M',
     })
       .then((url) => {
@@ -116,78 +121,189 @@ export function SendPanel({ active, onStatusChange }: SendPanelProps) {
     };
   }, [shareUrl]);
 
-  const sendMetadata = useCallback((conn: DataConnection, fileResult: OptimizeResult) => {
-    if (!conn.open) return;
-    const totalChunks = Math.max(1, Math.ceil(fileResult.blob.size / CHUNK_SIZE));
-    const meta: FileMetadataMessage = {
-      type: 'METADATA',
-      fileId: fileResult.fileId,
-      name: fileResult.fileName,
-      size: fileResult.blob.size,
-      mime: fileResult.mimeType,
+  const sendFileStartForIndex = useCallback(async (conn: DataConnection, fileIndex: number) => {
+    const items = queueRef.current;
+    if (abortedRef.current || !conn.open || fileIndex >= items.length) return;
+
+    const item = items[fileIndex];
+    const file = item.file;
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+
+    let compressed = compressedMapRef.current.get(fileIndex);
+    if (compressed === undefined) {
+      compressed = await probeLosslessCompression(file);
+      compressedMapRef.current.set(fileIndex, compressed);
+    }
+
+    if (abortedRef.current || !conn.open) return;
+
+    currentFileIndexRef.current = fileIndex;
+    const startMsg: FileStartMessage = {
+      type: 'FILE_START',
+      queueId: queueIdRef.current,
+      fileIndex,
+      name: file.name,
+      size: file.size,
+      mime: file.type || 'application/octet-stream',
       totalChunks,
+      compressed,
     };
-    conn.send(meta);
+    safeSend(conn, startMsg);
   }, []);
 
-  const startSendingFrom = useCallback(
-    async (chunkIndex: number) => {
-      const conn = connRef.current;
-      const fileResult = preparedRef.current;
-      if (!isConnectionOpen(conn) || !fileResult) return;
+  const beginQueueHandshake = useCallback(
+    async (conn: DataConnection) => {
+      const items = queueRef.current;
+      if (!conn.open || items.length === 0) return;
 
-      // Cancel any previous send loop before starting at a new offset
-      if (sendingRef.current) {
-        abortSendRef.current = true;
-        await new Promise((r) => window.setTimeout(r, 30));
-      }
+      abortedRef.current = false;
+      transferringRef.current = true;
+      setNotice(null);
+      setDoneSummary(null);
 
-      abortSendRef.current = false;
-      sendingRef.current = true;
+      const newQueueId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      queueIdRef.current = newQueueId;
+      currentFileIndexRef.current = 0;
+      priorBytesRef.current = 0;
+      totalBytesRef.current = items.reduce((sum, q) => sum + q.file.size, 0);
+      startedAtRef.current = Date.now();
+      startQueueBytesRef.current = 0;
+      rawBytesSentRef.current = 0;
+      wireBytesSentRef.current = 0;
+      compressedMapRef.current.clear();
+
       updateStatus('transferring');
 
-      try {
-        await sendFileChunks({
-          conn,
-          fileId: fileResult.fileId,
-          blob: fileResult.blob,
-          startChunk: chunkIndex,
-          shouldAbort: () => abortSendRef.current,
-          onProgress: (m) => {
-            setMetrics((prev) => ({
-              ...m,
-              lastAckedIndex: prev?.lastAckedIndex ?? -1,
-            }));
-          },
-          onFinish: () => {
-            if (!abortSendRef.current) {
-              updateStatus('completed');
-            }
-          },
-        });
-      } catch {
-        if (!abortSendRef.current) {
-          setPeerError('Transfer interrupted. Keep this tab open to resume.');
-          updateStatus('paused');
-        }
-      } finally {
-        sendingRef.current = false;
-      }
+      const queueMeta: QueueMetaMessage = {
+        type: 'QUEUE_META',
+        queueId: newQueueId,
+        totalFiles: items.length,
+        totalBytes: totalBytesRef.current,
+      };
+      safeSend(conn, queueMeta);
+
+      await sendFileStartForIndex(conn, 0);
     },
-    [updateStatus]
+    [sendFileStartForIndex, updateStatus]
   );
 
-  // Manage PeerJS host session
+  const streamSingleFileFromChunk = useCallback(
+    async (conn: DataConnection, fileIndex: number, startChunk: number) => {
+      const items = queueRef.current;
+      if (abortedRef.current || !conn.open || fileIndex >= items.length) return;
+      if (sendingFileLoopRef.current) return;
+
+      const file = items[fileIndex].file;
+      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      const safeStart = Math.max(0, Math.min(startChunk, totalChunks));
+      const compressed = compressedMapRef.current.get(fileIndex) ?? false;
+
+      sendingFileLoopRef.current = true;
+      try {
+        // Compute exact full-file SHA-256 incrementally (including already-sent chunks on resume)
+        const hasher = createSha256Hasher();
+        if (safeStart > 0) {
+          for (let i = 0; i < safeStart; i++) {
+            if (abortedRef.current || !conn.open) return;
+            const offset = i * CHUNK_SIZE;
+            const end = Math.min(offset + CHUNK_SIZE, file.size);
+            const rawSlice = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+            hasher.update(rawSlice);
+          }
+          startQueueBytesRef.current = priorBytesRef.current + Math.min(safeStart * CHUNK_SIZE, file.size);
+          startedAtRef.current = Date.now();
+        }
+
+        let lastEmitMs = 0;
+        let fileBytesSent = Math.min(safeStart * CHUNK_SIZE, file.size);
+
+        if (file.size === 0 && safeStart === 0) {
+          safeSend(conn, {
+            type: 'CHUNK',
+            queueId: queueIdRef.current,
+            fileIndex,
+            chunkIndex: 0,
+            buffer: new ArrayBuffer(0),
+          });
+          fileBytesSent = 0;
+        } else {
+          for (let chunkIndex = safeStart; chunkIndex < totalChunks; chunkIndex++) {
+            if (abortedRef.current || !conn.open) return;
+
+            await waitForBackpressureDrain(conn, () => abortedRef.current);
+            if (abortedRef.current || !conn.open) return;
+
+            const offset = chunkIndex * CHUNK_SIZE;
+            const end = Math.min(offset + CHUNK_SIZE, file.size);
+            const rawBytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+
+            if (abortedRef.current || !conn.open) return;
+
+            // Hash raw bytes before optional lossless compression
+            hasher.update(rawBytes);
+
+            const wireBytes = compressed ? compressChunk(rawBytes) : rawBytes;
+            rawBytesSentRef.current += rawBytes.byteLength;
+            wireBytesSentRef.current += wireBytes.byteLength;
+
+            safeSend(conn, {
+              type: 'CHUNK',
+              queueId: queueIdRef.current,
+              fileIndex,
+              chunkIndex,
+              buffer: toExactArrayBuffer(wireBytes),
+            });
+
+            fileBytesSent = end;
+            const now = Date.now();
+            if (now - lastEmitMs >= 80 || chunkIndex === totalChunks - 1) {
+              lastEmitMs = now;
+              setProgress(
+                computeQueueProgress({
+                  fileIndex,
+                  totalFiles: items.length,
+                  fileName: file.name,
+                  fileBytesDone: fileBytesSent,
+                  fileTotalBytes: file.size,
+                  priorQueueBytes: priorBytesRef.current,
+                  queueTotalBytes: totalBytesRef.current,
+                  startedAtMs: startedAtRef.current,
+                  startQueueBytes: startQueueBytesRef.current,
+                  compressed,
+                  rawBytesProcessed: rawBytesSentRef.current,
+                  wireBytesProcessed: wireBytesSentRef.current,
+                })
+              );
+            }
+          }
+        }
+
+        if (abortedRef.current || !conn.open) return;
+
+        const fileEnd: FileEndMessage = {
+          type: 'FILE_END',
+          queueId: queueIdRef.current,
+          fileIndex,
+          sha256: hasher.hex(),
+        };
+        safeSend(conn, fileEnd);
+      } finally {
+        sendingFileLoopRef.current = false;
+      }
+    },
+    []
+  );
+
+  // Manage PeerJS host room
   useEffect(() => {
     if (!active && !peerInitializedRef.current) return;
     peerInitializedRef.current = true;
 
     let disposed = false;
-    setPeerError(null);
+    setNotice(null);
     updateStatus('waiting');
 
-    const peerId = roomCodeToPeerId(roomCode);
-    const peer = new Peer(peerId, getPeerOptions());
+    const peer = new Peer(roomCodeToPeerId(roomCode), getPeerOptions());
     peerRef.current = peer;
 
     peer.on('open', () => {
@@ -203,65 +319,102 @@ export function SendPanel({ active, onStatusChange }: SendPanelProps) {
         return;
       }
 
-      // Close previous stale connection if any
       if (connRef.current && connRef.current !== conn) {
-        abortSendRef.current = true;
+        abortedRef.current = true;
         try {
           connRef.current.close();
         } catch {
-          // Ignore close error
+          // Ignore
         }
       }
 
       connRef.current = conn;
-      setPeerError(null);
+      abortedRef.current = false;
+      setNotice(null);
       updateStatus('connecting');
 
       conn.on('open', () => {
         if (disposed || connRef.current !== conn) return;
         updateStatus('connected');
-        if (preparedRef.current) {
-          sendMetadata(conn, preparedRef.current);
+        if (queueRef.current.length > 0 && !transferringRef.current) {
+          void beginQueueHandshake(conn);
+        } else if (queueRef.current.length > 0 && transferringRef.current) {
+          // Resume handshake if receiver reconnected mid-queue
+          void sendFileStartForIndex(conn, currentFileIndexRef.current);
         }
       });
 
       conn.on('data', (raw: unknown) => {
-        if (disposed || !isProtocolMessage(raw)) return;
+        if (disposed || connRef.current !== conn || !isProtocolMessage(raw)) return;
+
+        if (raw.type === 'CANCEL') {
+          abortedRef.current = true;
+          transferringRef.current = false;
+          setProgress(null);
+          setNotice(raw.reason || 'Cancelled by receiver');
+          updateStatus('cancelled');
+          try {
+            conn.close();
+          } catch {
+            // Ignore
+          }
+          connRef.current = null;
+          return;
+        }
+
+        if (raw.type === 'RESUME_FROM') {
+          if (raw.queueId !== queueIdRef.current) return;
+          void streamSingleFileFromChunk(conn, raw.fileIndex, raw.chunkIndex);
+          return;
+        }
 
         if (raw.type === 'ACK') {
-          if (preparedRef.current && raw.fileId === preparedRef.current.fileId) {
-            setLastAcked(raw.lastReceivedIndex);
-            setMetrics((prev) =>
-              prev ? { ...prev, lastAckedIndex: raw.lastReceivedIndex } : prev
-            );
-            const totalChunks = Math.max(1, Math.ceil(preparedRef.current.blob.size / CHUNK_SIZE));
-            if (raw.lastReceivedIndex >= totalChunks - 1) {
-              updateStatus('saved');
+          if (raw.queueId !== queueIdRef.current) return;
+          const items = queueRef.current;
+          const fileItem = items[raw.fileIndex];
+          if (!fileItem) return;
+          const totalChunks = Math.max(1, Math.ceil(fileItem.file.size / CHUNK_SIZE));
+          if (raw.lastChunkIndex >= totalChunks - 1 && raw.fileIndex === currentFileIndexRef.current) {
+            priorBytesRef.current += fileItem.file.size;
+            const nextIndex = raw.fileIndex + 1;
+            if (nextIndex < items.length) {
+              void sendFileStartForIndex(conn, nextIndex);
+            } else {
+              transferringRef.current = false;
+              setProgress(null);
+              setDoneSummary({
+                files: items.length,
+                bytes: totalBytesRef.current,
+                savedBytes: Math.max(0, rawBytesSentRef.current - wireBytesSentRef.current),
+              });
+              updateStatus('completed');
             }
-          }
-        } else if (raw.type === 'RESUME_FROM') {
-          if (preparedRef.current && raw.fileId === preparedRef.current.fileId) {
-            void startSendingFrom(raw.chunkIndex);
           }
         }
       });
 
       conn.on('close', () => {
         if (disposed || connRef.current !== conn) return;
-        abortSendRef.current = true;
         connRef.current = null;
-        if (preparedRef.current && sendingRef.current) {
+        if (transferringRef.current && !abortedRef.current) {
+          abortedRef.current = true;
           updateStatus('paused');
-        } else {
+          setNotice('Connection paused — waiting for receiver to reconnect.');
+        } else if (!abortedRef.current) {
           updateStatus('waiting');
         }
       });
 
       conn.on('error', () => {
         if (disposed || connRef.current !== conn) return;
-        abortSendRef.current = true;
-        setPeerError('Connection interrupted. Receiver can reconnect to resume.');
-        updateStatus('paused');
+        abortedRef.current = true;
+        if (transferringRef.current) {
+          updateStatus('paused');
+          setNotice('Connection interrupted — waiting for receiver to resume.');
+        } else {
+          updateStatus('error');
+          setNotice('Direct connection failed.');
+        }
       });
     });
 
@@ -271,13 +424,14 @@ export function SendPanel({ active, onStatusChange }: SendPanelProps) {
         setRoomCode(generateRoomCode());
         return;
       }
-      setPeerError(err.message || 'Signaling connection error. Try regenerating the code.');
+      setNotice(err.message || 'Signaling error. Try again.');
       updateStatus('error');
     });
 
     return () => {
       disposed = true;
-      abortSendRef.current = true;
+      abortedRef.current = true;
+      transferringRef.current = false;
       try {
         connRef.current?.close();
       } catch {
@@ -287,99 +441,71 @@ export function SendPanel({ active, onStatusChange }: SendPanelProps) {
       peer.destroy();
       peerRef.current = null;
     };
-  }, [active, roomCode, sendMetadata, startSendingFrom, updateStatus]);
+  }, [active, beginQueueHandshake, roomCode, sendFileStartForIndex, streamSingleFileFromChunk, updateStatus]);
 
-  const handleFilePicked = useCallback(
-    async (file: File | null) => {
-      if (!file) return;
-      abortSendRef.current = true;
-      setSelectedFile(file);
-      setPrepared(null);
-      setOptError(null);
-      setOptProgress(null);
-      setMetrics(null);
-      setLastAcked(-1);
-
-      const kind = getFileKind(file);
-      const nextMode: OptimizeMode = kind === 'other' ? 'original' : mode;
-      setMode(nextMode);
-
-      if (nextMode === 'original' || kind === 'other') {
-        const result = await prepareFileForTransfer(file, 'original', pdfPreset);
-        setPrepared(result);
-        preparedRef.current = result;
-        if (isConnectionOpen(connRef.current)) {
-          sendMetadata(connRef.current, result);
-        }
-      }
-    },
-    [mode, pdfPreset, sendMetadata]
-  );
-
-  const handleModeSelect = useCallback(
-    async (nextMode: OptimizeMode) => {
-      setMode(nextMode);
-      setOptError(null);
-      setMetrics(null);
-      setLastAcked(-1);
-
-      if (!selectedFile) return;
-      const kind = getFileKind(selectedFile);
-      if (nextMode === 'original' || kind === 'other') {
-        const result = await prepareFileForTransfer(selectedFile, 'original', pdfPreset);
-        setPrepared(result);
-        preparedRef.current = result;
-        if (isConnectionOpen(connRef.current)) {
-          sendMetadata(connRef.current, result);
-        }
-      } else {
-        setPrepared(null);
-        preparedRef.current = null;
-      }
-    },
-    [pdfPreset, selectedFile, sendMetadata]
-  );
-
-  const handlePresetSelect = useCallback((nextPreset: PdfPreset) => {
-    setPdfPreset(nextPreset);
-    setPrepared(null);
-    preparedRef.current = null;
-    setOptError(null);
-    setMetrics(null);
+  const handleAddFiles = useCallback((fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const additions: QueuedFile[] = [];
+    for (let i = 0; i < fileList.length; i++) {
+      const f = fileList[i];
+      additions.push({
+        id: `${f.name}-${f.size}-${f.lastModified}-${Math.random().toString(36).slice(2, 6)}`,
+        file: f,
+      });
+    }
+    setQueue((prev) => [...prev, ...additions]);
+    setDoneSummary(null);
+    setNotice(null);
   }, []);
 
-  const handleOptimizeAndReady = useCallback(async () => {
-    if (!selectedFile) return;
-    setIsOptimizing(true);
-    setOptError(null);
-    setOptProgress({ phase: 'Starting…', current: 0, total: 1, percent: 0 });
-    setMetrics(null);
-    setLastAcked(-1);
+  const handleRemoveFile = useCallback((id: string) => {
+    setQueue((prev) => prev.filter((item) => item.id !== id));
+  }, []);
 
-    try {
-      const result = await prepareFileForTransfer(selectedFile, mode, pdfPreset, (prog) => {
-        setOptProgress(prog);
-      });
-      setPrepared(result);
-      preparedRef.current = result;
-      if (isConnectionOpen(connRef.current)) {
-        sendMetadata(connRef.current, result);
+  const handleCancelSending = useCallback(() => {
+    abortedRef.current = true;
+    transferringRef.current = false;
+    const conn = connRef.current;
+    if (conn && conn.open) {
+      safeSend(conn, { type: 'CANCEL', reason: 'Cancelled by sender' });
+      try {
+        conn.close();
+      } catch {
+        // Ignore
       }
-    } catch (err) {
-      setOptError(
-        err instanceof Error ? err.message : 'Optimization failed. Try Original mode.'
-      );
-    } finally {
-      setIsOptimizing(false);
     }
-  }, [mode, pdfPreset, selectedFile, sendMetadata]);
+    connRef.current = null;
+    setProgress(null);
+    setDoneSummary(null);
+    setNotice('Transfer cancelled');
+    updateStatus('cancelled');
+    // Reset to waiting shortly after showing neutral feedback so sender is ready again
+    window.setTimeout(() => {
+      if (!connRef.current?.open && !transferringRef.current) {
+        updateStatus('waiting');
+      }
+    }, 1500);
+  }, [updateStatus]);
 
-  const handleCopy = useCallback(async (text: string, target: 'code' | 'link') => {
+  const handleStartManualSend = useCallback(() => {
+    if (isConnectionOpen(connRef.current) && queueRef.current.length > 0) {
+      void beginQueueHandshake(connRef.current);
+    }
+  }, [beginQueueHandshake]);
+
+  const handleCopyOrShareLink = useCallback(async () => {
+    const shared = await shareTextOrUrl(
+      'DocBeam Transfer',
+      `Receive my files directly with code ${roomCode}`,
+      shareUrl
+    );
+    if (shared) return;
+
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(shareUrl);
     } catch {
       const area = document.createElement('textarea');
-      area.value = text;
+      area.value = shareUrl;
       area.style.position = 'fixed';
       area.style.opacity = '0';
       document.body.appendChild(area);
@@ -387,452 +513,254 @@ export function SendPanel({ active, onStatusChange }: SendPanelProps) {
       document.execCommand('copy');
       document.body.removeChild(area);
     }
-    setCopiedTarget(target);
-    window.setTimeout(() => setCopiedTarget(null), 1800);
-  }, []);
+    setCopiedLink(true);
+    window.setTimeout(() => setCopiedLink(false), 1800);
+  }, [roomCode, shareUrl]);
 
-  const handleShareLink = useCallback(async () => {
-    const shared = await shareTextOrUrl(
-      'DocBeam Transfer',
-      `Receive my file directly over P2P with code ${roomCode}`,
-      shareUrl
-    );
-    if (!shared) {
-      await handleCopy(shareUrl, 'link');
-    }
-  }, [handleCopy, roomCode, shareUrl]);
-
-  const handlePublicUrlChange = useCallback((value: string) => {
-    setPublicUrl(value);
-    if (value.trim().length > 0) {
-      setPublicWebUrl(value);
-    }
-  }, []);
-
-  const handleRegenerateCode = useCallback(() => {
-    abortSendRef.current = true;
-    setMetrics(null);
-    setLastAcked(-1);
-    setPeerError(null);
-    setRoomCode(generateRoomCode());
-  }, []);
-
-  const handleTriggerSend = useCallback(() => {
-    if (isConnectionOpen(connRef.current) && preparedRef.current) {
-      sendMetadata(connRef.current, preparedRef.current);
-    }
-  }, [sendMetadata]);
-
-  const fileKind = selectedFile ? getFileKind(selectedFile) : null;
-  const isCompactEligible = fileKind === 'pdf' || fileKind === 'docx';
+  const totalQueueBytes = queue.reduce((sum, item) => sum + item.file.size, 0);
+  const isActivelyTransferring =
+    status === 'transferring' || status === 'connecting' || status === 'paused';
 
   return (
     <div className="space-y-4">
-      {/* File Selection Card */}
-      <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-xs font-semibold tracking-wider text-[#57534E] uppercase">
-            1. Document
-          </h2>
-          {selectedFile && (
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="text-xs font-medium text-[#B45309] active:opacity-70"
-            >
-              Change file
-            </button>
-          )}
-        </div>
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          handleAddFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
 
-        <input
-          ref={fileInputRef}
-          type="file"
-          className="hidden"
-          onChange={(e) => {
-            void handleFilePicked(e.target.files?.[0] ?? null);
-            e.target.value = '';
-          }}
-        />
-
-        {!selectedFile ? (
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setIsDragging(true);
-            }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setIsDragging(false);
-              void handleFilePicked(e.dataTransfer.files?.[0] ?? null);
-            }}
-            className={`flex w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-8 text-center transition ${
-              isDragging
-                ? 'border-[#B45309] bg-[#FEF3C7]/40'
-                : 'border-[#D6D0C5] bg-[#FAF9F6] active:bg-[#F3EFE8]'
-            }`}
-          >
-            <div className="mb-2.5 flex h-11 w-11 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
-              <Upload className="h-5 w-5" />
-            </div>
-            <span className="text-sm font-semibold text-[#1C1917]">
-              Choose PDF, DOCX, or any file
-            </span>
-            <span className="mt-1 text-xs text-[#78716C]">
-              Stays on your device · Direct P2P transfer
-            </span>
-          </button>
-        ) : (
-          <div className="space-y-3">
-            <div className="flex items-start gap-3 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] p-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#FEF3C7] text-[#B45309]">
-                <FileText className="h-5 w-5" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-semibold text-[#1C1917]">
-                  {selectedFile.name}
-                </p>
-                <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[#57534E]">
-                  <span className="rounded bg-[#E5E0D8]/70 px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-[#44403C] uppercase">
-                    {fileKind === 'other' ? 'FILE' : fileKind?.toUpperCase()}
-                  </span>
-                  <span className="font-mono-tabular">{formatBytes(selectedFile.size)}</span>
-                </div>
-              </div>
+      {/* Focused Progress View while Transferring */}
+      {isActivelyTransferring ? (
+        <div className="space-y-3">
+          <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="truncate text-sm font-semibold text-[#1C1917]">
+                {progress
+                  ? `File ${progress.fileIndex + 1} of ${progress.totalFiles} • ${progress.fileName}`
+                  : status === 'connecting'
+                    ? 'Connecting to receiver…'
+                    : 'Waiting to resume…'}
+              </span>
+              {progress && (
+                <span className="font-mono-tabular shrink-0 text-sm font-bold text-[#B45309]">
+                  {Math.round(progress.percent)}%
+                </span>
+              )}
             </div>
 
-            {/* Mode Selector */}
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={isOptimizing}
-                onClick={() => void handleModeSelect('original')}
-                className={`rounded-xl border px-3 py-2.5 text-left transition ${
-                  mode === 'original'
-                    ? 'border-[#B45309] bg-[#FEF3C7]/45 text-[#1C1917]'
-                    : 'border-[#E5E0D8] bg-white text-[#57534E]'
-                }`}
-              >
-                <div className="text-xs font-semibold">Original</div>
-                <div className="mt-0.5 text-[11px] text-[#78716C]">Exact lossless</div>
-              </button>
-
-              <button
-                type="button"
-                disabled={isOptimizing || !isCompactEligible}
-                onClick={() => void handleModeSelect('compact')}
-                className={`rounded-xl border px-3 py-2.5 text-left transition disabled:opacity-45 ${
-                  mode === 'compact' && isCompactEligible
-                    ? 'border-[#B45309] bg-[#FEF3C7]/45 text-[#1C1917]'
-                    : 'border-[#E5E0D8] bg-white text-[#57534E]'
-                }`}
-              >
-                <div className="flex items-center gap-1 text-xs font-semibold">
-                  <Sparkles className="h-3.5 w-3.5 text-[#B45309]" />
-                  Smart Compact
-                </div>
-                <div className="mt-0.5 text-[11px] text-[#78716C]">
-                  {isCompactEligible ? 'Data saver' : 'PDF/DOCX only'}
-                </div>
-              </button>
-            </div>
-
-            {/* PDF Preset Selector */}
-            {mode === 'compact' && fileKind === 'pdf' && (
-              <div className="grid grid-cols-2 gap-2">
-                {(['balanced', 'light'] as PdfPreset[]).map((presetKey) => {
-                  const preset = PDF_PRESETS[presetKey];
-                  const selected = pdfPreset === presetKey;
-                  return (
-                    <button
-                      key={presetKey}
-                      type="button"
-                      disabled={isOptimizing}
-                      onClick={() => handlePresetSelect(presetKey)}
-                      className={`rounded-lg border px-2.5 py-2 text-left transition ${
-                        selected
-                          ? 'border-[#B45309] bg-white ring-1 ring-[#B45309]/30'
-                          : 'border-[#E5E0D8] bg-[#FAF9F6]'
-                      }`}
-                    >
-                      <div className="text-xs font-semibold text-[#1C1917]">{preset.label}</div>
-                      <div className="font-mono-tabular text-[11px] text-[#78716C]">
-                        {preset.summary}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Optimize Action Button */}
-            {mode === 'compact' && isCompactEligible && !prepared && !isOptimizing && (
-              <button
-                type="button"
-                onClick={() => void handleOptimizeAndReady()}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 py-3 text-sm font-semibold text-white transition active:bg-[#92400E]"
-              >
-                <Sparkles className="h-4 w-4" />
-                Optimize {fileKind === 'pdf' ? 'PDF' : 'DOCX'} on Device
-              </button>
-            )}
-
-            {/* Optimization Progress */}
-            {isOptimizing && optProgress && (
-              <div className="rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] p-3">
-                <div className="mb-1.5 flex items-center justify-between text-xs">
-                  <span className="font-medium text-[#1C1917]">{optProgress.phase}</span>
-                  <span className="font-mono-tabular font-semibold text-[#B45309]">
-                    {optProgress.percent}%
-                  </span>
-                </div>
-                <div className="h-2 overflow-hidden rounded-full bg-[#E5E0D8]">
+            {progress && (
+              <>
+                <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-[#ECE7DE]">
                   <div
                     className="h-full rounded-full bg-[#B45309] transition-all duration-150"
-                    style={{ width: `${optProgress.percent}%` }}
+                    style={{ width: `${progress.percent}%` }}
                   />
                 </div>
-              </div>
-            )}
 
-            {/* Optimization Error */}
-            {optError && (
-              <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{optError}</span>
-              </div>
-            )}
-
-            {/* Prepared / Before -> After Summary Pill */}
-            {prepared && !isOptimizing && (
-              <div className="rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-mono-tabular text-xs font-semibold text-[#1C1917]">
-                    {formatBytes(prepared.originalSize)}
-                    {!prepared.usedOriginal && (
-                      <>
-                        <span className="mx-1.5 text-[#78716C]">→</span>
-                        <span className="text-[#B45309]">
-                          {formatBytes(prepared.optimizedSize)}
-                        </span>
-                      </>
-                    )}
+                <div className="mt-3.5 grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
+                    <div className="text-[10px] font-medium text-[#78716C] uppercase">Speed</div>
+                    <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
+                      {progress.speedBps > 0
+                        ? `${(progress.speedBps / (1024 * 1024)).toFixed(2)} MB/s`
+                        : '—'}
+                    </div>
                   </div>
-                  {!prepared.usedOriginal ? (
-                    <span className="rounded-full bg-[#FEF3C7] px-2.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-[#92400E]">
-                      −{prepared.savedPercent}% saved
-                    </span>
-                  ) : (
-                    <span className="rounded-full bg-[#E5E0D8] px-2.5 py-0.5 text-[11px] font-semibold text-[#44403C]">
-                      Original kept
-                    </span>
-                  )}
+                  <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
+                    <div className="text-[10px] font-medium text-[#78716C] uppercase">Sent</div>
+                    <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
+                      {formatBytes(progress.queueBytesDone)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
+                    <div className="text-[10px] font-medium text-[#78716C] uppercase">ETA</div>
+                    <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
+                      {status === 'paused' ? 'Paused' : formatDuration(progress.etaSec)}
+                    </div>
+                  </div>
                 </div>
-                {(prepared.fallbackReason || prepared.detailText) && (
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-[#57534E]">
-                    {prepared.fallbackReason || prepared.detailText}
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </section>
 
-      {/* Room Pairing Card */}
-      <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-xs font-semibold tracking-wider text-[#57534E] uppercase">
-            2. Share Room
-          </h2>
+                {progress.compressed && progress.wireSavedPercent > 0 && (
+                  <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[#F0FDF4] px-2.5 py-1 text-[11px] font-semibold text-[#15803D]">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Auto-packed losslessly · −{progress.wireSavedPercent}% bandwidth
+                  </div>
+                )}
+              </>
+            )}
+
+            {notice && <p className="mt-3 text-xs text-[#78716C]">{notice}</p>}
+          </section>
+
           <button
             type="button"
-            onClick={handleRegenerateCode}
-            className="inline-flex items-center gap-1 text-xs font-medium text-[#57534E] active:text-[#1C1917]"
+            onClick={handleCancelSending}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3.5 text-sm font-semibold text-[#DC2626] transition active:bg-[#FEE2E2]"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            New code
+            <X className="h-4 w-4" />
+            Cancel Sending
           </button>
         </div>
-
-        {/* APK Public Web URL Override */}
-        {native && (
-          <div className="mb-3 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] p-2.5">
-            <label
-              htmlFor="receiver-web-url"
-              className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#57534E]"
-            >
-              <Globe className="h-3.5 w-3.5 text-[#B45309]" />
-              Receiver Web URL
-            </label>
-            <input
-              id="receiver-web-url"
-              type="url"
-              inputMode="url"
-              value={publicUrl}
-              onChange={(e) => handlePublicUrlChange(e.target.value)}
-              placeholder="https://docbeam.vercel.app"
-              className="font-mono-tabular w-full rounded-lg border border-[#D6D0C5] bg-white px-2.5 py-2 text-xs text-[#1C1917] outline-none focus:border-[#B45309]"
-            />
-          </div>
-        )}
-
-        <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-center">
-          <div className="flex h-36 w-36 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-[#E5E0D8] bg-white p-1.5">
-            {qrDataUrl ? (
-              <img
-                src={qrDataUrl}
-                alt={`QR code for room ${roomCode}`}
-                className="h-full w-full object-contain"
-              />
+      ) : (
+        <>
+          {/* File Queue Card */}
+          <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+            {queue.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDragging(false);
+                  handleAddFiles(e.dataTransfer.files);
+                }}
+                className={`flex w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-9 text-center transition ${
+                  isDragging
+                    ? 'border-[#B45309] bg-[#FEF3C7]/35'
+                    : 'border-[#D6D0C5] bg-[#FAF9F6] active:bg-[#F3EFE8]'
+                }`}
+              >
+                <div className="mb-2.5 flex h-11 w-11 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
+                  <FilePlus2 className="h-5 w-5" />
+                </div>
+                <span className="text-sm font-semibold text-[#1C1917]">
+                  Select one or more files
+                </span>
+                <span className="mt-1 text-[11px] text-[#78716C]">
+                  100% intact • Direct P2P • SHA-256 verified
+                </span>
+              </button>
             ) : (
-              <div className="text-xs text-[#78716C]">QR…</div>
-            )}
-          </div>
+              <div className="space-y-3">
+                <div className="max-h-56 divide-y divide-[#F0ECE4] overflow-y-auto rounded-xl border border-[#E5E0D8]">
+                  {queue.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center gap-2.5 bg-[#FAF9F6] px-3 py-2.5"
+                    >
+                      <FileText className="h-4 w-4 shrink-0 text-[#B45309]" />
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-[#1C1917]">
+                        {item.file.name}
+                      </span>
+                      <span className="font-mono-tabular shrink-0 text-[11px] text-[#78716C]">
+                        {formatBytes(item.file.size)}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${item.file.name}`}
+                        onClick={() => handleRemoveFile(item.id)}
+                        className="ml-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#78716C] active:bg-[#E5E0D8] active:text-[#1C1917]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
 
-          <div className="w-full min-w-0 flex-1 space-y-2.5 text-center sm:text-left">
-            <div>
-              <div className="text-[11px] font-medium text-[#78716C]">Room Code</div>
-              <div className="font-mono-tabular mt-0.5 text-3xl font-bold tracking-[0.14em] text-[#1C1917]">
-                {roomCode}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-mono-tabular text-xs text-[#78716C]">
+                    {queue.length} file{queue.length === 1 ? '' : 's'} · {formatBytes(totalQueueBytes)}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D8] bg-[#FAF9F6] px-2.5 py-1.5 text-xs font-semibold text-[#1C1917] active:bg-[#EFEBE3]"
+                  >
+                    + Add files
+                  </button>
+                </div>
+
+                <p className="flex items-center gap-1.5 text-[11px] text-[#78716C]">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[#15803D]" />
+                  100% intact • Direct P2P • SHA-256 verified
+                </p>
+
+                {isConnectionOpen(connRef.current) && (
+                  <button
+                    type="button"
+                    onClick={handleStartManualSend}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 py-3 text-sm font-semibold text-white active:bg-[#92400E]"
+                  >
+                    <Send className="h-4 w-4" />
+                    {doneSummary ? 'Send Again' : `Send ${queue.length} File${queue.length === 1 ? '' : 's'}`}
+                  </button>
+                )}
               </div>
-            </div>
+            )}
+          </section>
 
-            <div className="grid grid-cols-3 gap-1.5">
-              <button
-                type="button"
-                onClick={() => void handleCopy(roomCode, 'code')}
-                className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#E5E0D8] bg-[#FAF9F6] px-2 py-2.5 text-xs font-semibold text-[#1C1917] active:bg-[#EFEBE3]"
-              >
-                {copiedTarget === 'code' ? (
-                  <Check className="h-3.5 w-3.5 text-[#B45309]" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-                {copiedTarget === 'code' ? 'Copied' : 'Code'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handleCopy(shareUrl, 'link')}
-                className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#E5E0D8] bg-[#FAF9F6] px-2 py-2.5 text-xs font-semibold text-[#1C1917] active:bg-[#EFEBE3]"
-              >
-                {copiedTarget === 'link' ? (
-                  <Check className="h-3.5 w-3.5 text-[#B45309]" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-                {copiedTarget === 'link' ? 'Copied' : 'Link'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handleShareLink()}
-                className="inline-flex items-center justify-center gap-1 rounded-lg bg-[#B45309] px-2 py-2.5 text-xs font-semibold text-white active:bg-[#92400E]"
-              >
-                <Share2 className="h-3.5 w-3.5" />
-                Share
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <p className="font-mono-tabular mt-3 truncate rounded-lg bg-[#FAF9F6] px-2.5 py-1.5 text-[11px] text-[#78716C]">
-          {shareUrl}
-        </p>
-
-        {peerError && (
-          <div className="mt-3 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{peerError}</span>
-          </div>
-        )}
-      </section>
-
-      {/* Transfer Status Card */}
-      {(metrics || status === 'connected' || status === 'transferring' || status === 'completed' || status === 'saved' || status === 'paused') && (
-        <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-          <div className="mb-2.5 flex items-center justify-between">
-            <h2 className="text-xs font-semibold tracking-wider text-[#57534E] uppercase">
-              3. Transfer
-            </h2>
-            {metrics && (
-              <span className="font-mono-tabular text-xs font-bold text-[#B45309]">
-                {Math.round(metrics.percent)}%
+          {/* Completed Confirmation */}
+          {doneSummary && (
+            <div className="flex items-center justify-between rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 text-xs text-[#15803D]">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                <ShieldCheck className="h-4 w-4" />
+                Sent {doneSummary.files} file{doneSummary.files === 1 ? '' : 's'} ({formatBytes(doneSummary.bytes)})
               </span>
-            )}
-          </div>
-
-          {metrics && (
-            <>
-              <div className="h-2.5 overflow-hidden rounded-full bg-[#ECE7DE]">
-                <div
-                  className="h-full rounded-full bg-[#B45309] transition-all duration-150"
-                  style={{ width: `${metrics.percent}%` }}
-                />
-              </div>
-
-              <div className="mt-3 grid grid-cols-3 gap-2 text-center">
-                <div className="rounded-lg bg-[#FAF9F6] px-2 py-2">
-                  <div className="text-[10px] font-medium text-[#78716C] uppercase">Speed</div>
-                  <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
-                    {metrics.speedBps > 0 ? `${(metrics.speedBps / (1024 * 1024)).toFixed(2)} MB/s` : '—'}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-[#FAF9F6] px-2 py-2">
-                  <div className="text-[10px] font-medium text-[#78716C] uppercase">Elapsed</div>
-                  <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
-                    {formatDuration(metrics.elapsedSec)}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-[#FAF9F6] px-2 py-2">
-                  <div className="text-[10px] font-medium text-[#78716C] uppercase">ETA</div>
-                  <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
-                    {status === 'completed' || status === 'saved'
-                      ? '0s'
-                      : formatDuration(metrics.etaSec)}
-                  </div>
-                </div>
-              </div>
-
-              <div className="font-mono-tabular mt-2 flex items-center justify-between text-[11px] text-[#78716C]">
-                <span>
-                  {formatBytes(metrics.bytesTransferred)} / {formatBytes(metrics.totalBytes)}
+              {doneSummary.savedBytes > 1024 && (
+                <span className="font-mono-tabular text-[11px]">
+                  −{formatBytes(doneSummary.savedBytes)} packed
                 </span>
-                <span>
-                  ACK {lastAcked >= 0 ? lastAcked + 1 : 0}/{metrics.totalChunks}
-                </span>
-              </div>
-            </>
+              )}
+            </div>
           )}
 
-          {prepared && isConnectionOpen(connRef.current) && status !== 'transferring' && (
+          {/* Neutral Cancel / Error Notice */}
+          {notice && (
+            <div className="rounded-xl border border-[#E5E0D8] bg-white px-3.5 py-2.5 text-center text-xs font-medium text-[#57534E]">
+              {notice}
+            </div>
+          )}
+
+          {/* Pairing Card */}
+          <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 text-center shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+            <div className="text-[11px] font-medium tracking-wider text-[#78716C] uppercase">
+              Room Code
+            </div>
+            <div className="font-mono-tabular mt-1 text-3xl font-bold tracking-[0.16em] text-[#1C1917]">
+              {roomCode}
+            </div>
+
+            <div className="mx-auto my-4 flex h-44 w-44 items-center justify-center overflow-hidden rounded-xl border border-[#E5E0D8] bg-white p-2">
+              {qrDataUrl ? (
+                <img
+                  src={qrDataUrl}
+                  alt={`QR code for ${roomCode}`}
+                  className="h-full w-full object-contain"
+                />
+              ) : (
+                <span className="text-xs text-[#78716C]">QR…</span>
+              )}
+            </div>
+
             <button
               type="button"
-              onClick={handleTriggerSend}
-              className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 py-3 text-sm font-semibold text-white active:bg-[#92400E]"
+              onClick={() => void handleCopyOrShareLink()}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 py-3 text-sm font-semibold text-white transition active:bg-[#92400E]"
             >
-              <Send className="h-4 w-4" />
-              {status === 'completed' || status === 'saved' ? 'Send Again' : 'Send File Now'}
+              {copiedLink ? (
+                <>
+                  <Check className="h-4 w-4" />
+                  Link Copied
+                </>
+              ) : (
+                <>
+                  <Share2 className="h-4 w-4" />
+                  Copy / Share Link
+                </>
+              )}
             </button>
-          )}
-
-          {status === 'connected' && !prepared && (
-            <p className="mt-1 text-xs text-[#57534E]">
-              Peer connected. Choose and prepare a document above to start streaming.
-            </p>
-          )}
-
-          {status === 'saved' && (
-            <div className="mt-3 flex items-center gap-2 rounded-xl bg-[#FEF3C7]/60 px-3 py-2 text-xs font-medium text-[#92400E]">
-              <Check className="h-4 w-4 shrink-0" />
-              Receiver confirmed all chunks.
-            </div>
-          )}
-        </section>
+          </section>
+        </>
       )}
     </div>
   );

@@ -1,8 +1,10 @@
+import { unzlibSync, zlibSync } from 'fflate';
+import { sha256 } from 'js-sha256';
 import type { DataConnection } from 'peerjs';
 
 export const CHUNK_SIZE = 64 * 1024; // 64 KB
 export const MAX_BUFFERED_AMOUNT = 1024 * 1024; // 1 MB
-export const ACK_INTERVAL_CHUNKS = 8; // Acknowledge every 512 KB
+export const ACK_INTERVAL_CHUNKS = 8; // 512 KB
 
 export type TransferStatus =
   | 'idle'
@@ -12,88 +14,167 @@ export type TransferStatus =
   | 'transferring'
   | 'paused'
   | 'completed'
-  | 'saved'
+  | 'cancelled'
   | 'error';
 
-export interface FileMetadataMessage {
-  type: 'METADATA';
-  fileId: string;
+export interface QueueMetaMessage {
+  type: 'QUEUE_META';
+  queueId: string;
+  totalFiles: number;
+  totalBytes: number;
+}
+
+export interface FileStartMessage {
+  type: 'FILE_START';
+  queueId: string;
+  fileIndex: number;
   name: string;
   size: number;
   mime: string;
   totalChunks: number;
+  compressed: boolean;
 }
 
 export interface ChunkMessage {
   type: 'CHUNK';
-  fileId: string;
-  index: number;
+  queueId: string;
+  fileIndex: number;
+  chunkIndex: number;
   buffer: ArrayBuffer;
 }
 
 export interface AckMessage {
   type: 'ACK';
-  fileId: string;
-  lastReceivedIndex: number;
+  queueId: string;
+  fileIndex: number;
+  lastChunkIndex: number;
+}
+
+export interface FileEndMessage {
+  type: 'FILE_END';
+  queueId: string;
+  fileIndex: number;
+  sha256: string;
 }
 
 export interface ResumeFromMessage {
   type: 'RESUME_FROM';
-  fileId: string;
+  queueId: string;
+  fileIndex: number;
   chunkIndex: number;
 }
 
-export type ProtocolMessage =
-  | FileMetadataMessage
-  | ChunkMessage
-  | AckMessage
-  | ResumeFromMessage;
-
-export interface TransferMetrics {
-  percent: number;
-  bytesTransferred: number;
-  totalBytes: number;
-  speedBps: number;
-  elapsedSec: number;
-  etaSec: number;
-  chunksDone: number;
-  totalChunks: number;
-  lastAckedIndex: number;
+export interface CancelMessage {
+  type: 'CANCEL';
+  reason?: string;
 }
 
-export function computeMetrics(
-  chunksDone: number,
-  totalChunks: number,
-  bytesTransferred: number,
-  totalBytes: number,
-  startedAtMs: number,
-  startBytes: number,
-  lastAckedIndex: number
-): TransferMetrics {
-  const clampedBytes = Math.min(bytesTransferred, totalBytes);
-  const elapsedSec = Math.max(0.001, (Date.now() - startedAtMs) / 1000);
-  const sessionBytes = Math.max(0, clampedBytes - startBytes);
-  const speedBps = sessionBytes / elapsedSec;
-  const remainingBytes = Math.max(0, totalBytes - clampedBytes);
-  const etaSec = speedBps > 0 ? remainingBytes / speedBps : -1;
-  const percent = totalBytes > 0 ? Math.min(100, (clampedBytes / totalBytes) * 100) : 100;
+export type ProtocolMessage =
+  | QueueMetaMessage
+  | FileStartMessage
+  | ChunkMessage
+  | AckMessage
+  | FileEndMessage
+  | ResumeFromMessage
+  | CancelMessage;
 
-  return {
-    percent,
-    bytesTransferred: clampedBytes,
-    totalBytes,
-    speedBps,
-    elapsedSec,
-    etaSec,
-    chunksDone,
-    totalChunks,
-    lastAckedIndex,
-  };
+export interface TransferProgress {
+  fileIndex: number;
+  totalFiles: number;
+  fileName: string;
+  fileBytesDone: number;
+  fileTotalBytes: number;
+  queueBytesDone: number;
+  queueTotalBytes: number;
+  percent: number;
+  speedBps: number;
+  etaSec: number;
+  compressed: boolean;
+  wireSavedBytes: number;
+  wireSavedPercent: number;
+}
+
+export type Sha256Hasher = ReturnType<typeof sha256.create>;
+
+export function createSha256Hasher(): Sha256Hasher {
+  return sha256.create();
+}
+
+export function isProtocolMessage(value: unknown): value is ProtocolMessage {
+  if (!value || typeof value !== 'object') return false;
+  const type = (value as { type?: unknown }).type;
+  return (
+    type === 'QUEUE_META' ||
+    type === 'FILE_START' ||
+    type === 'CHUNK' ||
+    type === 'ACK' ||
+    type === 'FILE_END' ||
+    type === 'RESUME_FROM' ||
+    type === 'CANCEL'
+  );
 }
 
 export function isConnectionOpen(conn: DataConnection | null): conn is DataConnection {
-  if (!conn) return false;
-  return Boolean(conn.open);
+  return Boolean(conn && conn.open);
+}
+
+export function safeSend(conn: DataConnection | null, message: ProtocolMessage): boolean {
+  if (!conn || !conn.open) return false;
+  try {
+    conn.send(message);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer) {
+    return bytes.buffer;
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy.buffer;
+}
+
+export async function normalizeIncomingBytes(
+  data: ArrayBuffer | ArrayBufferView | Blob
+): Promise<Uint8Array> {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  return new Uint8Array(await data.arrayBuffer());
+}
+
+/**
+ * Smart Auto-Lossless probe: test the first 64 KB with fflate zlibSync level 6.
+ * Activate lossless chunk compression only if sample shrinks below 90%.
+ */
+export async function probeLosslessCompression(file: File): Promise<boolean> {
+  if (file.size === 0) return false;
+  const sampleSize = Math.min(file.size, CHUNK_SIZE);
+  const sampleBytes = new Uint8Array(await file.slice(0, sampleSize).arrayBuffer());
+  if (sampleBytes.byteLength === 0) return false;
+  try {
+    const packed = zlibSync(sampleBytes, { level: 6 });
+    return packed.byteLength < sampleBytes.byteLength * 0.9;
+  } catch {
+    return false;
+  }
+}
+
+export function compressChunk(raw: Uint8Array): Uint8Array {
+  return zlibSync(raw, { level: 6 });
+}
+
+export function decompressChunk(packed: Uint8Array): Uint8Array {
+  return unzlibSync(packed);
 }
 
 export function waitForBackpressureDrain(
@@ -116,7 +197,7 @@ export function waitForBackpressureDrain(
       try {
         dc.removeEventListener('bufferedamountlow', onLow);
       } catch {
-        // Ignore listener removal errors on closed channels
+        // Ignore listener teardown on closed channel
       }
       resolve();
     };
@@ -131,7 +212,7 @@ export function waitForBackpressureDrain(
       dc.bufferedAmountLowThreshold = Math.floor(MAX_BUFFERED_AMOUNT / 2);
       dc.addEventListener('bufferedamountlow', onLow);
     } catch {
-      // Fall back to polling timeout if WebView doesn't expose bufferedamountlow
+      // Fall back to polling timeout on WebViews without bufferedamountlow
     }
 
     const poll = () => {
@@ -139,107 +220,66 @@ export function waitForBackpressureDrain(
         finish();
         return;
       }
-      timerId = window.setTimeout(poll, 35);
+      timerId = window.setTimeout(poll, 30);
     };
-    timerId = window.setTimeout(poll, 35);
+    timerId = window.setTimeout(poll, 30);
   });
 }
 
-export interface SendLoopOptions {
-  conn: DataConnection;
-  fileId: string;
-  blob: Blob;
-  startChunk: number;
-  shouldAbort: () => boolean;
-  onProgress: (metrics: TransferMetrics) => void;
-  onFinish: () => void;
-}
+export function computeQueueProgress(params: {
+  fileIndex: number;
+  totalFiles: number;
+  fileName: string;
+  fileBytesDone: number;
+  fileTotalBytes: number;
+  priorQueueBytes: number;
+  queueTotalBytes: number;
+  startedAtMs: number;
+  startQueueBytes: number;
+  compressed: boolean;
+  rawBytesProcessed: number;
+  wireBytesProcessed: number;
+}): TransferProgress {
+  const {
+    fileIndex,
+    totalFiles,
+    fileName,
+    fileBytesDone,
+    fileTotalBytes,
+    priorQueueBytes,
+    queueTotalBytes,
+    startedAtMs,
+    startQueueBytes,
+    compressed,
+    rawBytesProcessed,
+    wireBytesProcessed,
+  } = params;
 
-export async function sendFileChunks(options: SendLoopOptions): Promise<void> {
-  const { conn, fileId, blob, startChunk, shouldAbort, onProgress, onFinish } = options;
-  const totalBytes = blob.size;
-  const totalChunks = Math.max(1, Math.ceil(totalBytes / CHUNK_SIZE));
-  const safeStart = Math.max(0, Math.min(startChunk, totalChunks));
+  const clampedFileBytes = Math.min(fileBytesDone, fileTotalBytes);
+  const queueBytesDone = Math.min(priorQueueBytes + clampedFileBytes, queueTotalBytes);
+  const elapsedSec = Math.max(0.001, (Date.now() - startedAtMs) / 1000);
+  const sessionBytes = Math.max(0, queueBytesDone - startQueueBytes);
+  const speedBps = sessionBytes / elapsedSec;
+  const remaining = Math.max(0, queueTotalBytes - queueBytesDone);
+  const etaSec = speedBps > 0 ? remaining / speedBps : -1;
+  const percent = queueTotalBytes > 0 ? Math.min(100, (queueBytesDone / queueTotalBytes) * 100) : 100;
+  const wireSavedBytes = Math.max(0, rawBytesProcessed - wireBytesProcessed);
+  const wireSavedPercent =
+    rawBytesProcessed > 0 ? Math.round((wireSavedBytes / rawBytesProcessed) * 100) : 0;
 
-  const startedAtMs = Date.now();
-  const startBytes = Math.min(safeStart * CHUNK_SIZE, totalBytes);
-  let bytesSent = startBytes;
-  let lastProgressEmit = 0;
-
-  if (totalBytes === 0 && safeStart === 0) {
-    conn.send({
-      type: 'CHUNK',
-      fileId,
-      index: 0,
-      buffer: new ArrayBuffer(0),
-    } satisfies ChunkMessage);
-    onProgress(computeMetrics(1, 1, 0, 0, startedAtMs, 0, 0));
-    onFinish();
-    return;
-  }
-
-  for (let index = safeStart; index < totalChunks; index++) {
-    if (shouldAbort() || !conn.open) {
-      return;
-    }
-
-    await waitForBackpressureDrain(conn, shouldAbort);
-
-    if (shouldAbort() || !conn.open) {
-      return;
-    }
-
-    const offset = index * CHUNK_SIZE;
-    const end = Math.min(offset + CHUNK_SIZE, totalBytes);
-    const buffer = await blob.slice(offset, end).arrayBuffer();
-
-    if (shouldAbort() || !conn.open) {
-      return;
-    }
-
-    conn.send({
-      type: 'CHUNK',
-      fileId,
-      index,
-      buffer,
-    } satisfies ChunkMessage);
-
-    bytesSent = end;
-    const now = Date.now();
-    if (now - lastProgressEmit >= 80 || index === totalChunks - 1) {
-      lastProgressEmit = now;
-      onProgress(
-        computeMetrics(index + 1, totalChunks, bytesSent, totalBytes, startedAtMs, startBytes, -1)
-      );
-    }
-  }
-
-  onFinish();
-}
-
-export function normalizeIncomingBuffer(data: ArrayBuffer | ArrayBufferView | Blob): Promise<ArrayBuffer> {
-  if (data instanceof ArrayBuffer) {
-    return Promise.resolve(data);
-  }
-  if (ArrayBuffer.isView(data)) {
-    const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    const copy = new Uint8Array(view.byteLength);
-    copy.set(view);
-    return Promise.resolve(copy.buffer);
-  }
-  return data.arrayBuffer();
-}
-
-export function isProtocolMessage(value: unknown): value is ProtocolMessage {
-  if (!value || typeof value !== 'object') return false;
-  const type = (value as { type?: unknown }).type;
-  return type === 'METADATA' || type === 'CHUNK' || type === 'ACK' || type === 'RESUME_FROM';
-}
-
-export function findContiguousReceivedCount(chunks: (ArrayBuffer | null)[]): number {
-  let count = 0;
-  while (count < chunks.length && chunks[count] !== null) {
-    count += 1;
-  }
-  return count;
+  return {
+    fileIndex,
+    totalFiles,
+    fileName,
+    fileBytesDone: clampedFileBytes,
+    fileTotalBytes,
+    queueBytesDone,
+    queueTotalBytes,
+    percent,
+    speedBps,
+    etaSec,
+    compressed,
+    wireSavedBytes,
+    wireSavedPercent,
+  };
 }
