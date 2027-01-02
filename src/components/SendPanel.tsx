@@ -827,8 +827,120 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
                 </div>
               )}
 
-              {/* INSTANT PAIRING CARD — visible immediately on opening Send page */}
+              {/* Step 1: Document / File Selection Card (strictly above QR code) */}
+              <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+                <h2 className="mb-3 text-sm font-bold text-[#1C1917]">{t.stepChooseDocs}</h2>
+
+                {queue.length === 0 ? (
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDragging(true);
+                    }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setIsDragging(false);
+                      handleAddFiles(e.dataTransfer.files);
+                    }}
+                    onClick={() => fileInputRef.current?.click()}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        fileInputRef.current?.click();
+                      }
+                    }}
+                    className={`flex w-full cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-6 text-center transition ${
+                      isDragging
+                        ? 'border-[#B45309] bg-[#FEF3C7]/35'
+                        : 'border-[#D6D0C5] bg-[#FAF9F6] active:bg-[#F3EFE8]'
+                    }`}
+                  >
+                    <div className="mb-2.5 flex h-11 w-11 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
+                      <FilePlus2 className="h-5 w-5" />
+                    </div>
+                    <p className="text-sm font-semibold text-[#1C1917]">{t.pickFilesTitle}</p>
+                    <p className="mt-1 text-xs text-[#78716C]">{t.pickFilesHint}</p>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        fileInputRef.current?.click();
+                      }}
+                      className="mt-3.5 inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-[#B45309] px-5 text-sm font-semibold text-white shadow-sm transition active:bg-[#92400E]"
+                    >
+                      <FilePlus2 className="h-4 w-4" />
+                      {t.selectDocumentsBtn}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="max-h-52 divide-y divide-[#F0ECE4] overflow-y-auto rounded-xl border border-[#E5E0D8]">
+                      {queue.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex min-h-11 items-center gap-2.5 bg-[#FAF9F6] px-3 py-2"
+                        >
+                          {renderFileIcon(item.file)}
+                          <span className="min-w-0 flex-1 truncate text-xs font-medium text-[#1C1917]">
+                            {item.file.name}
+                          </span>
+                          <span className="font-mono-tabular shrink-0 text-[11px] text-[#78716C]">
+                            {formatBytes(item.file.size)}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${item.file.name}`}
+                            onClick={() => handleRemoveFile(item.id)}
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#78716C] active:bg-[#E5E0D8] active:text-[#1C1917]"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-mono-tabular text-xs font-medium text-[#78716C]">
+                        {queue.length} {queue.length === 1 ? t.fileSingular : t.filePlural} •{' '}
+                        {formatBytes(totalQueueBytes)}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="inline-flex min-h-10 items-center rounded-lg border border-[#E5E0D8] bg-[#FAF9F6] px-3 text-xs font-semibold text-[#1C1917] active:bg-[#EFEBE3]"
+                      >
+                        {t.addFiles}
+                      </button>
+                    </div>
+
+                    <p className="flex items-center gap-1.5 text-[11px] text-[#78716C]">
+                      <ShieldCheck className="h-3.5 w-3.5 text-[#15803D]" />
+                      {t.intactNote}
+                    </p>
+
+                    {receiverConnected && (
+                      <button
+                        type="button"
+                        onClick={handleStartManualSend}
+                        className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white active:bg-[#92400E]"
+                      >
+                        <Send className="h-4 w-4" />
+                        {doneSummary ? t.sendAgainBtn : t.sendFilesBtn}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </section>
+
+              {/* Step 2: Instant Pairing Card — always visible directly below document picker */}
               <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 text-center shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+                <h2 className="mb-3.5 text-left text-sm font-bold text-[#1C1917]">
+                  {t.stepSharePairing}
+                </h2>
+
                 <div className="mx-auto mb-3.5 flex h-44 w-44 items-center justify-center overflow-hidden rounded-xl border border-[#E5E0D8] bg-white p-2">
                   {qrDataUrl ? (
                     <img
@@ -896,94 +1008,6 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
                     )}
                   </button>
                 </div>
-              </section>
-
-              {/* Flexible Multi-File Selector (before OR after pairing) */}
-              <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-                {queue.length === 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setIsDragging(true);
-                    }}
-                    onDragLeave={() => setIsDragging(false)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setIsDragging(false);
-                      handleAddFiles(e.dataTransfer.files);
-                    }}
-                    className={`flex min-h-28 w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-6 text-center transition ${
-                      isDragging
-                        ? 'border-[#B45309] bg-[#FEF3C7]/35'
-                        : 'border-[#D6D0C5] bg-[#FAF9F6] active:bg-[#F3EFE8]'
-                    }`}
-                  >
-                    <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
-                      <FilePlus2 className="h-5 w-5" />
-                    </div>
-                    <span className="text-sm font-semibold text-[#1C1917]">{t.pickFilesTitle}</span>
-                    <span className="mt-0.5 text-xs text-[#78716C]">{t.pickFilesHint}</span>
-                  </button>
-                ) : (
-                  <div className="space-y-3">
-                    <div className="max-h-52 divide-y divide-[#F0ECE4] overflow-y-auto rounded-xl border border-[#E5E0D8]">
-                      {queue.map((item) => (
-                        <div
-                          key={item.id}
-                          className="flex min-h-11 items-center gap-2.5 bg-[#FAF9F6] px-3 py-2"
-                        >
-                          {renderFileIcon(item.file)}
-                          <span className="min-w-0 flex-1 truncate text-xs font-medium text-[#1C1917]">
-                            {item.file.name}
-                          </span>
-                          <span className="font-mono-tabular shrink-0 text-[11px] text-[#78716C]">
-                            {formatBytes(item.file.size)}
-                          </span>
-                          <button
-                            type="button"
-                            aria-label={`Remove ${item.file.name}`}
-                            onClick={() => handleRemoveFile(item.id)}
-                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#78716C] active:bg-[#E5E0D8] active:text-[#1C1917]"
-                          >
-                            <X className="h-4 w-4" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="font-mono-tabular text-xs font-medium text-[#78716C]">
-                        {queue.length} {queue.length === 1 ? t.fileSingular : t.filePlural} •{' '}
-                        {formatBytes(totalQueueBytes)}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex min-h-10 items-center rounded-lg border border-[#E5E0D8] bg-[#FAF9F6] px-3 text-xs font-semibold text-[#1C1917] active:bg-[#EFEBE3]"
-                      >
-                        {t.addFiles}
-                      </button>
-                    </div>
-
-                    <p className="flex items-center gap-1.5 text-[11px] text-[#78716C]">
-                      <ShieldCheck className="h-3.5 w-3.5 text-[#15803D]" />
-                      {t.intactNote}
-                    </p>
-
-                    {receiverConnected && (
-                      <button
-                        type="button"
-                        onClick={handleStartManualSend}
-                        className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white active:bg-[#92400E]"
-                      >
-                        <Send className="h-4 w-4" />
-                        {doneSummary ? t.sendAgainBtn : t.sendFilesBtn}
-                      </button>
-                    )}
-                  </div>
-                )}
               </section>
 
               {doneSummary && (

@@ -54,8 +54,11 @@ export interface Strings {
   copied: string;
   shareLink: string;
   linkCopied: string;
+  stepChooseDocs: string;
   pickFilesTitle: string;
   pickFilesHint: string;
+  selectDocumentsBtn: string;
+  stepSharePairing: string;
   addFiles: string;
   fileSingular: string;
   filePlural: string;
@@ -148,8 +151,11 @@ const en: Strings = {
   copied: 'Copied',
   shareLink: 'Share Link',
   linkCopied: 'Link Copied',
-  pickFilesTitle: 'Tap to choose documents or any files',
+  stepChooseDocs: '1. Choose your documents or files',
+  pickFilesTitle: 'Tap here to choose PDF, DOCX, or any files to send',
   pickFilesHint: 'PDF, DOCX, photos, videos & more',
+  selectDocumentsBtn: 'Select Documents',
+  stepSharePairing: '2. Ask receiver to scan QR or enter code',
   addFiles: '+ Add files',
   fileSingular: 'file',
   filePlural: 'files',
@@ -240,8 +246,11 @@ const hi: Strings = {
   copied: 'कॉपी हो गया',
   shareLink: 'लिंक शेयर करें',
   linkCopied: 'लिंक कॉपी हुआ',
-  pickFilesTitle: 'दस्तावेज़ या कोई भी फ़ाइल चुनने के लिए टैप करें',
+  stepChooseDocs: '1. अपने दस्तावेज़ या फ़ाइलें चुनें',
+  pickFilesTitle: 'PDF, DOCX या कोई भी फ़ाइल चुनने के लिए यहाँ टैप करें',
   pickFilesHint: 'PDF, DOCX, फ़ोटो, वीडियो और अन्य',
+  selectDocumentsBtn: 'दस्तावेज़ चुनें',
+  stepSharePairing: '2. रिसीवर से QR स्कैन करने या कोड दर्ज करने को कहें',
   addFiles: '+ और जोड़ें',
   fileSingular: 'फ़ाइल',
   filePlural: 'फ़ाइलें',
@@ -332,8 +341,11 @@ const mr: Strings = {
   copied: 'कॉपी झाले',
   shareLink: 'लिंक शेअर करा',
   linkCopied: 'लिंक कॉपी झाली',
-  pickFilesTitle: 'कागदपत्रे किंवा कोणतीही फाइल निवडण्यासाठी टॅप करा',
+  stepChooseDocs: '1. तुमची कागदपत्रे किंवा फायली निवडा',
+  pickFilesTitle: 'PDF, DOCX किंवा कोणतीही फाइल निवडण्यासाठी येथे टॅप करा',
   pickFilesHint: 'PDF, DOCX, फोटो, व्हिडिओ आणि अधिक',
+  selectDocumentsBtn: 'कागदपत्रे निवडा',
+  stepSharePairing: '2. रिसीव्हरला QR स्कॅन करायला किंवा कोड टाकायला सांगा',
   addFiles: '+ आणखी जोडा',
   fileSingular: 'फाइल',
   filePlural: 'फायली',
@@ -424,8 +436,11 @@ const bn: Strings = {
   copied: 'কপি হয়েছে',
   shareLink: 'লিংক শেয়ার',
   linkCopied: 'লিংক কপি হয়েছে',
-  pickFilesTitle: 'ডকুমেন্ট বা যেকোনো ফাইল বেছে নিতে ট্যাপ করুন',
+  stepChooseDocs: '1. আপনার ডকুমেন্ট বা ফাইল বেছে নিন',
+  pickFilesTitle: 'PDF, DOCX বা যেকোনো ফাইল পাঠাতে এখানে ট্যাপ করুন',
   pickFilesHint: 'PDF, DOCX, ছবি, ভিডিও এবং আরও অনেক কিছু',
+  selectDocumentsBtn: 'ডকুমেন্ট নির্বাচন করুন',
+  stepSharePairing: '2. প্রাপককে QR স্ক্যান করতে বা কোড লিখতে বলুন',
   addFiles: '+ আরও যোগ করুন',
   fileSingular: 'ফাইল',
   filePlural: 'ফাইল',
@@ -516,8 +531,11 @@ const ta: Strings = {
   copied: 'நகலெடுக்கப்பட்டது',
   shareLink: 'இணைப்பைப் பகிர்',
   linkCopied: 'இணைப்பு நகலானது',
-  pickFilesTitle: 'ஆவணங்கள் அல்லது எந்த கோப்பையும் தேர்வு செய்ய தட்டவும்',
+  stepChooseDocs: '1. உங்கள் ஆவணங்கள் அல்லது கோப்புகளைத் தேர்ந்தெடுக்கவும்',
+  pickFilesTitle: 'PDF, DOCX அல்லது எந்த கோப்பையும் அனுப்ப இங்கே தட்டவும்',
   pickFilesHint: 'PDF, DOCX, படங்கள், வீடியோக்கள் மற்றும் பல',
+  selectDocumentsBtn: 'ஆவணங்களைத் தேர்ந்தெடு',
+  stepSharePairing: '2. பெறுநரை QR ஸ்கேன் செய்ய அல்லது குறியீட்டை உள்ளிடச் சொல்லவும்',
   addFiles: '+ மேலும் சேர்',
   fileSingular: 'கோப்பு',
   filePlural: 'கோப்புகள்',
@@ -608,8 +626,11 @@ const te: Strings = {
   copied: 'కాపీ అయింది',
   shareLink: 'లింక్ షేర్',
   linkCopied: 'లింక్ కాపీ అయింది',
-  pickFilesTitle: 'పత్రాలు లేదా ఏవైనా ఫైల్‌లను ఎంచుకోవడానికి ట్యాప్ చేయండి',
+  stepChooseDocs: '1. మీ పత్రాలు లేదా ఫైల్‌లను ఎంచుకోండి',
+  pickFilesTitle: 'PDF, DOCX లేదా ఏవైనా ఫైల్‌లను పంపడానికి ఇక్కడ ట్యాప్ చేయండి',
   pickFilesHint: 'PDF, DOCX, ఫోటోలు, వీడియోలు మరియు మరిన్ని',
+  selectDocumentsBtn: 'పత్రాలను ఎంచుకోండి',
+  stepSharePairing: '2. రిసీవర్‌ను QR స్కాన్ చేయమని లేదా కోడ్ నమోదు చేయమని చెప్పండి',
   addFiles: '+ మరిన్ని జోడించండి',
   fileSingular: 'ఫైల్',
   filePlural: 'ఫైల్‌లు',
