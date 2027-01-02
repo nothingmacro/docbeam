@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import Peer, { type DataConnection } from 'peerjs';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -22,29 +21,32 @@ import {
 } from '../lib/fileWriter';
 import type { Strings } from '../lib/i18n';
 import {
+  detectConnectionRoute,
   formatBytes,
   formatDuration,
   formatRoomCode,
-  getPeerOptions,
   normalizeRoomCode,
-  roomCodeToPeerId,
+  type ConnectionRoute,
 } from '../lib/p2pConfig';
 import {
   CHUNKS_PER_BLOCK,
   computeQueueProgress,
   countVerifiedBlocks,
-  createSha256Hasher,
+  createAsyncSha256Hasher,
   createWakeLockController,
   decompressChunk,
   findFirstUnverifiedBlock,
-  isProtocolMessage,
+  isChunkSliceMeta,
+  isControlMessage,
   normalizeIncomingBytes,
-  safeSend,
+  openDocBeamRoom,
+  safeSendControl,
   type AckMessage,
+  type AsyncSha256Hasher,
   type BlockAckMessage,
+  type DocBeamSession,
   type FileStartMessage,
   type ResumeFromMessage,
-  type Sha256Hasher,
   type TransferProgress,
   type TransferStatus,
 } from '../lib/p2pTransfer';
@@ -56,31 +58,41 @@ interface ReceivePanelProps {
   onBack: () => void;
 }
 
+const CONNECT_TIMEOUT_MS = 12_000;
+
 export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelProps) {
   const [codeInput, setCodeInput] = useState<string>(() =>
     autoConnectCode ? formatRoomCode(autoConnectCode) : ''
   );
   const [scannerOpen, setScannerOpen] = useState<boolean>(false);
   const [status, setStatus] = useState<TransferStatus>('idle');
+  const [route, setRoute] = useState<ConnectionRoute>(null);
+  const [connectTimedOut, setConnectTimedOut] = useState<boolean>(false);
   const [senderPaused, setSenderPaused] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [progress, setProgress] = useState<TransferProgress | null>(null);
   const [completedFiles, setCompletedFiles] = useState<CompletedFile[]>([]);
   const [canResume, setCanResume] = useState<boolean>(false);
 
-  const peerRef = useRef<Peer | null>(null);
-  const connRef = useRef<DataConnection | null>(null);
+  const sessionRef = useRef<DocBeamSession | null>(null);
+  const connectedPeerIdRef = useRef<string | null>(null);
   const wakeLockRef = useRef(createWakeLockController());
   const autoConnectedRef = useRef<boolean>(false);
+  const connectGenRef = useRef<number>(0);
+  const connectTimeoutRef = useRef<number>(0);
+  const routeTimersRef = useRef<number[]>([]);
 
   const msgQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSlicePartsRef = useRef<Map<string, { parts: (Uint8Array | undefined)[]; count: number }>>(
+    new Map()
+  );
   const queueIdRef = useRef<string>('');
   const totalFilesRef = useRef<number>(1);
   const totalQueueBytesRef = useRef<number>(0);
   const priorQueueBytesRef = useRef<number>(0);
   const activeFileRef = useRef<FileStartMessage | null>(null);
   const writerRef = useRef<StreamFileWriter | null>(null);
-  const hasherRef = useRef<Sha256Hasher | null>(null);
+  const hasherRef = useRef<AsyncSha256Hasher | null>(null);
   const blockBitmapRef = useRef<Uint8Array>(new Uint8Array(0));
   const pendingBlockChunksRef = useRef<Uint8Array[]>([]);
   const pendingBlockStartChunkRef = useRef<number>(0);
@@ -97,24 +109,28 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
   const tRef = useRef(t);
   tRef.current = t;
 
-  const teardownPeer = useCallback(() => {
+  const clearTimers = useCallback(() => {
+    if (connectTimeoutRef.current) {
+      window.clearTimeout(connectTimeoutRef.current);
+      connectTimeoutRef.current = 0;
+    }
     if (autoReconnectTimerRef.current) {
       window.clearTimeout(autoReconnectTimerRef.current);
       autoReconnectTimerRef.current = 0;
     }
-    try {
-      connRef.current?.close();
-    } catch {
-      // Ignore
-    }
-    connRef.current = null;
-    try {
-      peerRef.current?.destroy();
-    } catch {
-      // Ignore
-    }
-    peerRef.current = null;
+    routeTimersRef.current.forEach((id) => window.clearTimeout(id));
+    routeTimersRef.current = [];
   }, []);
+
+  const teardownSession = useCallback(() => {
+    connectGenRef.current += 1;
+    clearTimers();
+    connectedPeerIdRef.current = null;
+    setRoute(null);
+    setConnectTimedOut(false);
+    sessionRef.current?.leave();
+    sessionRef.current = null;
+  }, [clearTimers]);
 
   const discardActiveWriter = useCallback(async () => {
     const w = writerRef.current;
@@ -122,8 +138,10 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
     if (w) {
       await w.abort();
     }
-    activeFileRef.current = null;
+    hasherRef.current?.dispose();
     hasherRef.current = null;
+    activeFileRef.current = null;
+    pendingSlicePartsRef.current.clear();
     blockBitmapRef.current = new Uint8Array(0);
     pendingBlockChunksRef.current = [];
     pendingBlockStartChunkRef.current = 0;
@@ -133,14 +151,19 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
 
   useEffect(() => {
     return () => {
-      teardownPeer();
+      teardownSession();
       void wakeLockRef.current.release();
       void discardActiveWriter();
     };
-  }, [discardActiveWriter, teardownPeer]);
+  }, [discardActiveWriter, teardownSession]);
 
   const flushPendingBlock = useCallback(
-    async (conn: DataConnection, activeFile: FileStartMessage, blockIndex: number) => {
+    async (
+      session: DocBeamSession,
+      peerId: string,
+      activeFile: FileStartMessage,
+      blockIndex: number
+    ) => {
       const writer = writerRef.current;
       const hasher = hasherRef.current;
       if (!writer || !hasher) return;
@@ -169,7 +192,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
         blockIndex,
         verifiedBlocks: verifiedCount,
       };
-      safeSend(conn, blockAck);
+      void safeSendControl(session, peerId, blockAck);
     },
     []
   );
@@ -187,6 +210,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
       setScannerOpen(false);
       setNotice(null);
       setSenderPaused(false);
+      setConnectTimedOut(false);
       cancelledRef.current = false;
       autoReconnectCodeRef.current = digits;
 
@@ -202,32 +226,184 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
         setCanResume(false);
       }
 
-      teardownPeer();
+      teardownSession();
+      const myGen = connectGenRef.current;
       setStatus('connecting');
 
-      const peer = new Peer(getPeerOptions());
-      peerRef.current = peer;
+      connectTimeoutRef.current = window.setTimeout(() => {
+        if (connectGenRef.current !== myGen || connectedPeerIdRef.current) return;
+        setConnectTimedOut(true);
+      }, CONNECT_TIMEOUT_MS);
 
-      const targetPeerId = roomCodeToPeerId(digits);
+      const scheduleRouteDetection = (session: DocBeamSession, peerId: string) => {
+        routeTimersRef.current.forEach((id) => window.clearTimeout(id));
+        routeTimersRef.current = [];
+        const check = () => {
+          if (connectGenRef.current !== myGen || connectedPeerIdRef.current !== peerId) return;
+          const pc = session.room.getPeers()[peerId]?.connection;
+          void detectConnectionRoute(pc).then((detected) => {
+            if (
+              connectGenRef.current === myGen &&
+              connectedPeerIdRef.current === peerId &&
+              detected
+            ) {
+              setRoute(detected);
+            }
+          });
+        };
+        check();
+        routeTimersRef.current.push(window.setTimeout(check, 1000));
+        routeTimersRef.current.push(window.setTimeout(check, 3000));
+      };
 
-      peer.on('open', () => {
-        if (peerRef.current !== peer) return;
+      const handleFullChunk = async (
+        session: DocBeamSession,
+        peerId: string,
+        queueId: string,
+        fileIndex: number,
+        chunkIndex: number,
+        wireBytes: Uint8Array
+      ) => {
+        const activeFile = activeFileRef.current;
+        if (!activeFile) return;
+        if (queueId !== activeFile.queueId || fileIndex !== activeFile.fileIndex) {
+          return;
+        }
+        if (chunkIndex !== nextChunkIndexRef.current) return;
 
-        const conn = peer.connect(targetPeerId, {
-          serialization: 'binary',
-          reliable: true,
-        });
-        connRef.current = conn;
+        const rawBytes =
+          activeFile.compressed && wireBytes.byteLength > 0
+            ? decompressChunk(wireBytes)
+            : wireBytes;
 
-        conn.on('open', () => {
-          if (connRef.current !== conn) return;
+        const chunkCopy = new Uint8Array(rawBytes.byteLength);
+        chunkCopy.set(rawBytes);
+        pendingBlockChunksRef.current.push(chunkCopy);
+
+        nextChunkIndexRef.current += 1;
+        fileBytesReceivedRef.current += chunkCopy.byteLength;
+        rawBytesRef.current += chunkCopy.byteLength;
+        wireBytesRef.current += wireBytes.byteLength;
+
+        const blockIndex = Math.floor(chunkIndex / CHUNKS_PER_BLOCK);
+        const isLastChunkInBlock =
+          (chunkIndex + 1) % CHUNKS_PER_BLOCK === 0 ||
+          nextChunkIndexRef.current === activeFile.totalChunks;
+
+        if (isLastChunkInBlock) {
+          await flushPendingBlock(session, peerId, activeFile, blockIndex);
+        }
+
+        const now = Date.now();
+        if (now - lastEmitMsRef.current >= 80 || isLastChunkInBlock) {
+          lastEmitMsRef.current = now;
+          setProgress(
+            computeQueueProgress({
+              fileIndex: activeFile.fileIndex,
+              totalFiles: totalFilesRef.current,
+              fileName: activeFile.name,
+              fileBytesDone: fileBytesReceivedRef.current,
+              fileTotalBytes: activeFile.size,
+              priorQueueBytes: priorQueueBytesRef.current,
+              queueTotalBytes: totalQueueBytesRef.current || activeFile.size,
+              startedAtMs: startedAtRef.current,
+              startQueueBytes: startQueueBytesRef.current,
+              compressed: activeFile.compressed,
+              rawBytesProcessed: rawBytesRef.current,
+              wireBytesProcessed: wireBytesRef.current,
+              verifiedBlocks: countVerifiedBlocks(blockBitmapRef.current),
+              totalBlocks: activeFile.totalBlocks,
+            })
+          );
+        }
+      };
+
+      void openDocBeamRoom(digits).then((session) => {
+        if (connectGenRef.current !== myGen) {
+          session.leave();
+          return;
+        }
+        sessionRef.current = session;
+
+        session.room.onPeerJoin(({ peerId }) => {
+          if (connectGenRef.current !== myGen) return;
+          if (connectTimeoutRef.current) {
+            window.clearTimeout(connectTimeoutRef.current);
+            connectTimeoutRef.current = 0;
+          }
+          connectedPeerIdRef.current = peerId;
+          setConnectTimedOut(false);
           setNotice(null);
           setCanResume(false);
+          setRoute(null);
           setStatus('connected');
+          scheduleRouteDetection(session, peerId);
         });
 
-        conn.on('data', (raw: unknown) => {
-          if (connRef.current !== conn || !isProtocolMessage(raw)) return;
+        session.chunkAction.onMessage((rawBytes, ctx) => {
+          if (connectGenRef.current !== myGen || ctx.peerId !== connectedPeerIdRef.current) {
+            return;
+          }
+          if (!isChunkSliceMeta(ctx.metadata)) return;
+          const meta = ctx.metadata;
+          const slice = normalizeIncomingBytes(rawBytes);
+          const sliceCopy = new Uint8Array(slice.byteLength);
+          sliceCopy.set(slice);
+
+          let fullChunk: Uint8Array | null = null;
+          if (meta.n === 1) {
+            fullChunk = sliceCopy;
+          } else {
+            const key = `${meta.q}:${meta.f}:${meta.c}`;
+            let entry = pendingSlicePartsRef.current.get(key);
+            if (!entry) {
+              entry = { parts: new Array<Uint8Array | undefined>(meta.n), count: 0 };
+              pendingSlicePartsRef.current.set(key, entry);
+            }
+            if (!entry.parts[meta.p]) {
+              entry.parts[meta.p] = sliceCopy;
+              entry.count += 1;
+            }
+            if (entry.count === meta.n) {
+              pendingSlicePartsRef.current.delete(key);
+              const totalLen = entry.parts.reduce((sum, p) => sum + (p?.byteLength ?? 0), 0);
+              const merged = new Uint8Array(totalLen);
+              let pos = 0;
+              for (const part of entry.parts) {
+                if (part) {
+                  merged.set(part, pos);
+                  pos += part.byteLength;
+                }
+              }
+              fullChunk = merged;
+            }
+          }
+
+          if (!fullChunk) return;
+          const payload = fullChunk;
+
+          msgQueueRef.current = msgQueueRef.current
+            .then(async () => {
+              if (cancelledRef.current || connectGenRef.current !== myGen) return;
+              await handleFullChunk(session, ctx.peerId, meta.q, meta.f, meta.c, payload);
+            })
+            .catch((err) => {
+              if (!cancelledRef.current && connectGenRef.current === myGen) {
+                void wakeLockRef.current.release();
+                setNotice(err instanceof Error ? err.message : tRef.current.writeError);
+                setStatus('error');
+              }
+            });
+        });
+
+        session.ctrlAction.onMessage((raw, ctx) => {
+          if (
+            connectGenRef.current !== myGen ||
+            ctx.peerId !== connectedPeerIdRef.current ||
+            !isControlMessage(raw)
+          ) {
+            return;
+          }
 
           if (raw.type === 'CANCEL') {
             cancelledRef.current = true;
@@ -239,7 +415,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
             void wakeLockRef.current.release();
             setStatus('cancelled');
             void discardActiveWriter();
-            teardownPeer();
+            teardownSession();
             return;
           }
 
@@ -261,7 +437,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
 
           msgQueueRef.current = msgQueueRef.current
             .then(async () => {
-              if (cancelledRef.current || connRef.current !== conn) return;
+              if (cancelledRef.current || connectGenRef.current !== myGen) return;
 
               if (raw.type === 'QUEUE_META') {
                 if (raw.queueId !== queueIdRef.current) {
@@ -271,7 +447,11 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
                   priorQueueBytesRef.current = 0;
                   rawBytesRef.current = 0;
                   wireBytesRef.current = 0;
+                  pendingSlicePartsRef.current.clear();
                   setCompletedFiles([]);
+                  setNotice(null);
+                  setSenderPaused(false);
+                  setStatus('transferring');
                 }
                 return;
               }
@@ -288,6 +468,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
                 if (sameActive) {
                   resumeBlockIndex = findFirstUnverifiedBlock(blockBitmapRef.current);
                   pendingBlockChunksRef.current = [];
+                  pendingSlicePartsRef.current.clear();
                   pendingBlockStartChunkRef.current = resumeBlockIndex * CHUNKS_PER_BLOCK;
                   nextChunkIndexRef.current = resumeBlockIndex * CHUNKS_PER_BLOCK;
                   fileBytesReceivedRef.current = Math.min(
@@ -297,7 +478,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
                 } else {
                   await discardActiveWriter();
                   activeFileRef.current = raw;
-                  hasherRef.current = createSha256Hasher();
+                  hasherRef.current = createAsyncSha256Hasher();
                   blockBitmapRef.current = new Uint8Array(raw.totalBlocks);
                   pendingBlockChunksRef.current = [];
                   pendingBlockStartChunkRef.current = 0;
@@ -339,69 +520,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
                   blockIndex: resumeBlockIndex,
                   chunkIndex: resumeBlockIndex * CHUNKS_PER_BLOCK,
                 };
-                safeSend(conn, resumeMsg);
-                return;
-              }
-
-              if (raw.type === 'CHUNK') {
-                const activeFile = activeFileRef.current;
-                if (!activeFile) return;
-                if (
-                  raw.queueId !== activeFile.queueId ||
-                  raw.fileIndex !== activeFile.fileIndex
-                ) {
-                  return;
-                }
-                if (raw.chunkIndex !== nextChunkIndexRef.current) return;
-
-                const wireBytes = await normalizeIncomingBytes(raw.buffer);
-                if (cancelledRef.current) return;
-
-                const rawBytes =
-                  activeFile.compressed && wireBytes.byteLength > 0
-                    ? decompressChunk(wireBytes)
-                    : wireBytes;
-
-                const chunkCopy = new Uint8Array(rawBytes.byteLength);
-                chunkCopy.set(rawBytes);
-                pendingBlockChunksRef.current.push(chunkCopy);
-
-                nextChunkIndexRef.current += 1;
-                fileBytesReceivedRef.current += chunkCopy.byteLength;
-                rawBytesRef.current += chunkCopy.byteLength;
-                wireBytesRef.current += wireBytes.byteLength;
-
-                const blockIndex = Math.floor(raw.chunkIndex / CHUNKS_PER_BLOCK);
-                const isLastChunkInBlock =
-                  (raw.chunkIndex + 1) % CHUNKS_PER_BLOCK === 0 ||
-                  nextChunkIndexRef.current === activeFile.totalChunks;
-
-                if (isLastChunkInBlock) {
-                  await flushPendingBlock(conn, activeFile, blockIndex);
-                }
-
-                const now = Date.now();
-                if (now - lastEmitMsRef.current >= 80 || isLastChunkInBlock) {
-                  lastEmitMsRef.current = now;
-                  setProgress(
-                    computeQueueProgress({
-                      fileIndex: activeFile.fileIndex,
-                      totalFiles: totalFilesRef.current,
-                      fileName: activeFile.name,
-                      fileBytesDone: fileBytesReceivedRef.current,
-                      fileTotalBytes: activeFile.size,
-                      priorQueueBytes: priorQueueBytesRef.current,
-                      queueTotalBytes: totalQueueBytesRef.current || activeFile.size,
-                      startedAtMs: startedAtRef.current,
-                      startQueueBytes: startQueueBytesRef.current,
-                      compressed: activeFile.compressed,
-                      rawBytesProcessed: rawBytesRef.current,
-                      wireBytesProcessed: wireBytesRef.current,
-                      verifiedBlocks: countVerifiedBlocks(blockBitmapRef.current),
-                      totalBlocks: activeFile.totalBlocks,
-                    })
-                  );
-                }
+                void safeSendControl(session, ctx.peerId, resumeMsg);
                 return;
               }
 
@@ -421,10 +540,13 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
                   const lastBlock = Math.floor(
                     pendingBlockStartChunkRef.current / CHUNKS_PER_BLOCK
                   );
-                  await flushPendingBlock(conn, activeFile, lastBlock);
+                  await flushPendingBlock(session, ctx.peerId, activeFile, lastBlock);
                 }
 
-                const computedDigest = hasher.hex();
+                const computedDigest = await hasher.digest();
+                hasher.dispose();
+                hasherRef.current = null;
+
                 const completed = await writer.finish({
                   id: `${activeFile.queueId}-${activeFile.fileIndex}`,
                   name: activeFile.name,
@@ -436,7 +558,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
 
                 writerRef.current = null;
                 activeFileRef.current = null;
-                hasherRef.current = null;
+                pendingSlicePartsRef.current.clear();
                 blockBitmapRef.current = new Uint8Array(0);
                 pendingBlockChunksRef.current = [];
                 priorQueueBytesRef.current += completed.size;
@@ -451,10 +573,10 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
                   fileIndex: raw.fileIndex,
                   lastChunkIndex: Math.max(0, activeFile.totalChunks - 1),
                 };
-                safeSend(conn, finalAck);
+                await safeSendControl(session, ctx.peerId, finalAck);
 
                 if (raw.fileIndex + 1 >= totalFilesRef.current) {
-                  autoReconnectCodeRef.current = '';
+                  // Keep room open so sender can click "Send More Files" without rescanning
                   setProgress(null);
                   setCanResume(false);
                   void wakeLockRef.current.release();
@@ -463,7 +585,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
               }
             })
             .catch((err) => {
-              if (!cancelledRef.current) {
+              if (!cancelledRef.current && connectGenRef.current === myGen) {
                 void wakeLockRef.current.release();
                 setNotice(err instanceof Error ? err.message : tRef.current.writeError);
                 setStatus('error');
@@ -471,9 +593,10 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
             });
         });
 
-        conn.on('close', () => {
-          if (connRef.current !== conn) return;
-          connRef.current = null;
+        session.room.onPeerLeave(({ peerId }) => {
+          if (connectGenRef.current !== myGen || peerId !== connectedPeerIdRef.current) return;
+          connectedPeerIdRef.current = null;
+          setRoute(null);
           void wakeLockRef.current.release();
           if (cancelledRef.current) return;
 
@@ -482,41 +605,34 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
             setNotice(tRef.current.droppedVerifiedSaved);
             setStatus('paused');
           } else {
-            setStatus('idle');
+            setStatus((prev) => (prev === 'completed' ? 'completed' : 'idle'));
           }
         });
 
-        conn.on('error', () => {
-          if (connRef.current !== conn) return;
-          void wakeLockRef.current.release();
-          if (activeFileRef.current && writerRef.current) {
-            setCanResume(true);
-            setNotice(tRef.current.interruptedResume);
-            setStatus('paused');
-          } else {
+        session.room.onError((err) => {
+          if (connectGenRef.current !== myGen) return;
+          if (err.code === 'relay-failed') {
+            if (!connectedPeerIdRef.current) {
+              setNotice(tRef.current.signalingError);
+              setStatus(activeFileRef.current && writerRef.current ? 'paused' : 'error');
+              if (activeFileRef.current && writerRef.current) setCanResume(true);
+            }
+            return;
+          }
+          if (err.code === 'peer-connect-failed') {
+            void wakeLockRef.current.release();
             setNotice(tRef.current.connFailed);
-            setStatus('error');
+            if (activeFileRef.current && writerRef.current) {
+              setCanResume(true);
+              setStatus('paused');
+            } else {
+              setStatus('error');
+            }
           }
         });
-      });
-
-      peer.on('error', (err: { type?: string; message?: string }) => {
-        if (peerRef.current !== peer) return;
-        void wakeLockRef.current.release();
-        if (err.type === 'peer-unavailable') {
-          setNotice(tRef.current.roomNotFound);
-        } else {
-          setNotice(err.message || tRef.current.signalingError);
-        }
-        if (activeFileRef.current && writerRef.current) {
-          setCanResume(true);
-          setStatus('paused');
-        } else {
-          setStatus('error');
-        }
       });
     },
-    [discardActiveWriter, flushPendingBlock, teardownPeer]
+    [discardActiveWriter, flushPendingBlock, teardownSession]
   );
 
   // Auto-connect immediately when launched via ?code=XXXXXX deep link
@@ -531,7 +647,8 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
 
   // Auto-reconnect on network recovery mid-transfer
   useEffect(() => {
-    const onOnline = () => {
+    const attemptRecover = () => {
+      if (document.visibilityState === 'hidden') return;
       if (
         cancelledRef.current ||
         !activeFileRef.current ||
@@ -540,7 +657,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
       ) {
         return;
       }
-      if (connRef.current?.open) return;
+      if (connectedPeerIdRef.current) return;
 
       if (autoReconnectTimerRef.current) {
         window.clearTimeout(autoReconnectTimerRef.current);
@@ -552,9 +669,11 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
       }, 600);
     };
 
-    window.addEventListener('online', onOnline);
+    window.addEventListener('online', attemptRecover);
+    document.addEventListener('visibilitychange', attemptRecover);
     return () => {
-      window.removeEventListener('online', onOnline);
+      window.removeEventListener('online', attemptRecover);
+      document.removeEventListener('visibilitychange', attemptRecover);
       if (autoReconnectTimerRef.current) {
         window.clearTimeout(autoReconnectTimerRef.current);
       }
@@ -566,29 +685,30 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
     autoReconnectCodeRef.current = '';
     setSenderPaused(false);
     void wakeLockRef.current.release();
-    const conn = connRef.current;
-    if (conn && conn.open) {
-      safeSend(conn, { type: 'CANCEL', reason: t.cancelledByReceiver });
+    const session = sessionRef.current;
+    const peerId = connectedPeerIdRef.current;
+    if (session && peerId) {
+      void safeSendControl(session, peerId, { type: 'CANCEL', reason: t.cancelledByReceiver });
     }
-    teardownPeer();
+    teardownSession();
     void discardActiveWriter();
     setProgress(null);
     setCanResume(false);
     setNotice(t.transferCancelled);
     setStatus('cancelled');
-  }, [discardActiveWriter, t.cancelledByReceiver, t.transferCancelled, teardownPeer]);
+  }, [discardActiveWriter, t.cancelledByReceiver, t.transferCancelled, teardownSession]);
 
   const handleDisconnectWaiting = useCallback(() => {
     cancelledRef.current = true;
     autoReconnectCodeRef.current = '';
     void wakeLockRef.current.release();
-    teardownPeer();
+    teardownSession();
     void discardActiveWriter();
     setProgress(null);
     setCanResume(false);
     setNotice(null);
     setStatus('idle');
-  }, [discardActiveWriter, teardownPeer]);
+  }, [discardActiveWriter, teardownSession]);
 
   const handleBackClick = useCallback(() => {
     const active = status === 'transferring' || status === 'paused';
@@ -597,10 +717,10 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
       if (!ok) return;
       handleCancelReceiving();
     } else {
-      teardownPeer();
+      teardownSession();
     }
     onBack();
-  }, [handleCancelReceiving, onBack, status, t.confirmCancelBack, teardownPeer]);
+  }, [handleCancelReceiving, onBack, status, t.confirmCancelBack, teardownSession]);
 
   const handleReset = useCallback(() => {
     for (const file of completedFiles) {
@@ -610,14 +730,14 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
     autoReconnectCodeRef.current = '';
     setSenderPaused(false);
     void wakeLockRef.current.release();
-    teardownPeer();
+    teardownSession();
     void discardActiveWriter();
     setCompletedFiles([]);
     setProgress(null);
     setCanResume(false);
     setNotice(null);
     setStatus('idle');
-  }, [completedFiles, discardActiveWriter, teardownPeer]);
+  }, [completedFiles, discardActiveWriter, teardownSession]);
 
   const handleSaveOne = useCallback(
     async (file: CompletedFile) => {
@@ -643,6 +763,15 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
   };
   const pill = statusPill[status];
 
+  const routeLabel =
+    route === 'wifi'
+      ? t.routeWifi
+      : route === 'direct'
+        ? t.routeDirect
+        : route === 'relay'
+          ? t.routeRelay
+          : null;
+
   const isActiveView =
     status === 'connecting' ||
     status === 'connected' ||
@@ -667,12 +796,19 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
             <h1 className="text-lg font-bold tracking-tight text-[#1C1917]">{t.receiveTitle}</h1>
           </div>
 
-          <span
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${pill.style}`}
-          >
-            <span className={`h-1.5 w-1.5 rounded-full ${pill.dot}`} />
-            {pill.label}
-          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {routeLabel && connectedPeerIdRef.current && (
+              <span className="rounded-full border border-[#E5E0D8] bg-white px-2 py-0.5 text-[10px] font-medium text-[#78716C]">
+                {routeLabel}
+              </span>
+            )}
+            <span
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${pill.style}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${pill.dot}`} />
+              {pill.label}
+            </span>
+          </div>
         </header>
 
         <main className="space-y-4">
@@ -713,6 +849,25 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
                         </span>
                       )}
                     </div>
+
+                    {status === 'connecting' && connectTimedOut && (
+                      <div className="mt-3 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3 text-xs text-[#92400E]">
+                        <p className="font-medium">{t.takingLongerHint}</p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            connectToRoom(
+                              codeInput,
+                              Boolean(activeFileRef.current && writerRef.current)
+                            )
+                          }
+                          className="mt-2.5 flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg bg-[#B45309] px-3 text-xs font-semibold text-white active:bg-[#92400E]"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          {t.retryBtn}
+                        </button>
+                      </div>
+                    )}
 
                     {progress && (
                       <>

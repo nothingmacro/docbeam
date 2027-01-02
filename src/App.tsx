@@ -12,8 +12,10 @@ import {
 } from './lib/i18n';
 import {
   getPublicWebUrl,
+  getTurnUrl,
   normalizeRoomCode,
   setPublicWebUrl,
+  setTurnUrl,
 } from './lib/p2pConfig';
 import '../index.css';
 
@@ -41,6 +43,7 @@ export function App() {
   });
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [publicUrl, setPublicUrlState] = useState<string>(() => getPublicWebUrl());
+  const [turnUrl, setTurnUrlState] = useState<string>(() => getTurnUrl());
 
   const t = TRANSLATIONS[lang];
 
@@ -59,6 +62,11 @@ export function App() {
     if (val.trim().length > 0) {
       setPublicWebUrl(val);
     }
+  };
+
+  const handleTurnUrlChange = (val: string) => {
+    setTurnUrlState(val);
+    setTurnUrl(val);
   };
 
   const handleGoHome = () => {
@@ -91,9 +99,11 @@ export function App() {
       lang={lang}
       settingsOpen={settingsOpen}
       publicUrl={publicUrl}
+      turnUrl={turnUrl}
       onToggleSettings={() => setSettingsOpen((prev) => !prev)}
       onSelectLang={handleSelectLang}
       onPublicUrlChange={handlePublicUrlChange}
+      onTurnUrlChange={handleTurnUrlChange}
       onChooseSend={() => {
         setSettingsOpen(false);
         setScreen('send');

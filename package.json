@@ -23,11 +23,11 @@
     "@capacitor/core": "^8.7.2",
     "@capacitor/filesystem": "^8.1.7",
     "@capacitor/share": "^8.0.4",
+    "@trystero-p2p/mqtt": "^0.27.1",
     "fflate": "^0.8.4",
     "js-sha256": "^1.1.0",
     "jsqr": "^1.4.0",
     "lucide-react": "^1.98.0",
-    "peerjs": "^1.5.5",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

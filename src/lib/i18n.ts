@@ -116,6 +116,17 @@ export interface Strings {
   closeScanner: string;
   startingCamera: string;
   cameraDenied: string;
+  // Networking & reliability additions
+  turnRelayUrl: string;
+  turnRelayUrlHint: string;
+  routeWifi: string;
+  routeDirect: string;
+  routeRelay: string;
+  takingLongerHint: string;
+  retryBtn: string;
+  autoPauseSlow: string;
+  autoPausedSlowNotice: string;
+  sendMoreFiles: string;
 }
 
 const en: Strings = {
@@ -211,6 +222,16 @@ const en: Strings = {
   closeScanner: 'Close Scanner',
   startingCamera: 'Starting camera…',
   cameraDenied: 'Camera access denied — enter the room code manually.',
+  turnRelayUrl: 'TURN Relay URL (Optional)',
+  turnRelayUrlHint: 'Optional JSON endpoint returning iceServers for strict mobile networks.',
+  routeWifi: 'Local Wi-Fi',
+  routeDirect: 'Direct P2P',
+  routeRelay: 'Relay',
+  takingLongerHint: "Taking longer than usual — make sure sender's screen is open",
+  retryBtn: 'Retry',
+  autoPauseSlow: 'Auto-pause if slow',
+  autoPausedSlowNotice: 'Auto-paused — speed stayed under 250 KB/s.',
+  sendMoreFiles: 'Send More Files',
 };
 
 const hi: Strings = {
@@ -306,6 +327,16 @@ const hi: Strings = {
   closeScanner: 'स्कैनर बंद करें',
   startingCamera: 'कैमरा शुरू हो रहा है…',
   cameraDenied: 'कैमरा अनुमति नहीं मिली — कोड हाथ से दर्ज करें।',
+  turnRelayUrl: 'TURN रिले URL (वैकल्पिक)',
+  turnRelayUrlHint: 'कठोर मोबाइल नेटवर्क के लिए iceServers देने वाला वैकल्पिक JSON एंडपॉइंट।',
+  routeWifi: 'लोकल Wi-Fi',
+  routeDirect: 'डायरेक्ट P2P',
+  routeRelay: 'रिले',
+  takingLongerHint: 'सामान्य से ज़्यादा समय लग रहा है — जांचें कि भेजने वाले की स्क्रीन खुली है',
+  retryBtn: 'पुनः प्रयास',
+  autoPauseSlow: 'धीमा हो तो रोकें',
+  autoPausedSlowNotice: 'अपने आप रुका — गति 250 KB/s से कम रही।',
+  sendMoreFiles: 'और फ़ाइलें भेजें',
 };
 
 const mr: Strings = {
@@ -401,6 +432,16 @@ const mr: Strings = {
   closeScanner: 'स्कॅनर बंद करा',
   startingCamera: 'कॅमेरा सुरू होत आहे…',
   cameraDenied: 'कॅमेरा परवानगी नाकारली — कोड हाताने टाका.',
+  turnRelayUrl: 'TURN रिले URL (ऐच्छिक)',
+  turnRelayUrlHint: 'कठोर मोबाइल नेटवर्कसाठी iceServers देणारा ऐच्छिक JSON एंडपॉइंट.',
+  routeWifi: 'लोकल Wi-Fi',
+  routeDirect: 'डायरेक्ट P2P',
+  routeRelay: 'रिले',
+  takingLongerHint: 'नेहमीपेक्षा जास्त वेळ लागत आहे — पाठवणारी स्क्रीन उघडी असल्याचे तपासा',
+  retryBtn: 'पुन्हा प्रयत्न',
+  autoPauseSlow: 'वेग कमी झाल्यास थांबवा',
+  autoPausedSlowNotice: 'आपोआप थांबवले — वेग 250 KB/s पेक्षा कमी राहिला.',
+  sendMoreFiles: 'आणखी फायली पाठवा',
 };
 
 const bn: Strings = {
@@ -496,6 +537,16 @@ const bn: Strings = {
   closeScanner: 'স্ক্যানার বন্ধ করুন',
   startingCamera: 'ক্যামেরা চালু হচ্ছে…',
   cameraDenied: 'ক্যামেরা অনুমতি দেওয়া হয়নি — কোড নিজে লিখুন।',
+  turnRelayUrl: 'TURN রিলে URL (ঐচ্ছিক)',
+  turnRelayUrlHint: 'কঠোর মোবাইল নেটওয়ার্কের জন্য iceServers দেয় এমন ঐচ্ছিক JSON এন্ডপয়েন্ট।',
+  routeWifi: 'লোকাল Wi-Fi',
+  routeDirect: 'ডাইরেক্ট P2P',
+  routeRelay: 'রিলে',
+  takingLongerHint: 'স্বাভাবিকের চেয়ে বেশি সময় লাগছে — প্রেরকের স্ক্রিন খোলা আছে কিনা দেখুন',
+  retryBtn: 'আবার চেষ্টা',
+  autoPauseSlow: 'ধীর হলে বিরতি',
+  autoPausedSlowNotice: 'স্বয়ংক্রিয় বিরতি — গতি 250 KB/s এর নিচে ছিল।',
+  sendMoreFiles: 'আরও ফাইল পাঠান',
 };
 
 const ta: Strings = {
@@ -591,6 +642,16 @@ const ta: Strings = {
   closeScanner: 'ஸ்கேனரை மூடு',
   startingCamera: 'கேமரா தொடங்குகிறது…',
   cameraDenied: 'கேமரா அனுமதி மறுக்கப்பட்டது — குறியீட்டைக் கைமுறையாக உள்ளிடவும்.',
+  turnRelayUrl: 'TURN ரிலே URL (விருப்பம்)',
+  turnRelayUrlHint: 'கடுமையான மொபைல் நெட்வொர்க்கிற்கு iceServers வழங்கும் விருப்ப JSON முனை.',
+  routeWifi: 'உள்ளூர் Wi-Fi',
+  routeDirect: 'நேரடி P2P',
+  routeRelay: 'ரிலே',
+  takingLongerHint: 'வழக்கத்தை விட அதிக நேரம் எடுக்கிறது — அனுப்புநர் திரை திறந்திருக்கிறதா எனப் பார்க்கவும்',
+  retryBtn: 'மீண்டும் முயற்சி',
+  autoPauseSlow: 'வேகம் குறைந்தால் நிறுத்து',
+  autoPausedSlowNotice: 'தானாக நிறுத்தப்பட்டது — வேகம் 250 KB/s கீழ் இருந்தது.',
+  sendMoreFiles: 'மேலும் கோப்புகள் அனுப்பு',
 };
 
 const te: Strings = {
@@ -686,6 +747,16 @@ const te: Strings = {
   closeScanner: 'స్కానర్ మూసివేయి',
   startingCamera: 'కెమెరా మొదలవుతోంది…',
   cameraDenied: 'కెమెరా అనుమతి నిరాకరించబడింది — కోడ్ మాన్యువల్‌గా నమోదు చేయండి.',
+  turnRelayUrl: 'TURN రిలే URL (ఐచ్ఛికం)',
+  turnRelayUrlHint: 'కఠినమైన మొబైల్ నెట్‌వర్క్‌ల కోసం iceServers ఇచ్చే ఐచ్ఛిక JSON ఎండ్‌పాయింట్.',
+  routeWifi: 'లోకల్ Wi-Fi',
+  routeDirect: 'డైరెక్ట్ P2P',
+  routeRelay: 'రిలే',
+  takingLongerHint: 'సాధారణం కంటే ఎక్కువ సమయం పడుతోంది — పంపినవారి స్క్రీన్ తెరిచి ఉందో లేదో చూడండి',
+  retryBtn: 'మళ్ళీ ప్రయత్నించండి',
+  autoPauseSlow: 'నెమ్మదిస్తే ఆపు',
+  autoPausedSlowNotice: 'ఆటో-ఆపు — వేగం 250 KB/s కంటే తక్కువగా ఉంది.',
+  sendMoreFiles: 'మరిన్ని ఫైల్‌లను పంపండి',
 };
 
 export const TRANSLATIONS: Record<LangCode, Strings> = { en, hi, mr, bn, ta, te };

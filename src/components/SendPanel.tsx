@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import Peer, { type DataConnection } from 'peerjs';
 import QRCode from 'qrcode';
 import {
   ArrowLeft,
@@ -25,27 +24,32 @@ import { shareTextOrUrl } from '../lib/fileWriter';
 import type { Strings } from '../lib/i18n';
 import {
   buildShareUrl,
+  detectConnectionRoute,
   formatBytes,
   formatDuration,
   formatRoomCode,
   generateRoomCode,
-  getPeerOptions,
+  getAutoPauseSlow,
   isNativeApp,
-  roomCodeToPeerId,
+  setAutoPauseSlow,
+  type ConnectionRoute,
 } from '../lib/p2pConfig';
 import {
   CHUNK_SIZE,
+  SLOW_SPEED_DURATION_MS,
+  SLOW_SPEED_THRESHOLD_BPS,
   compressChunk,
   computeQueueProgress,
-  createSha256Hasher,
+  createAsyncSha256Hasher,
   createWakeLockController,
   getTotalBlocks,
-  isConnectionOpen,
-  isProtocolMessage,
+  hasLiveRelaySocket,
+  isControlMessage,
+  openDocBeamRoom,
   probeLosslessCompression,
-  safeSend,
-  toExactArrayBuffer,
-  waitForBackpressureDrain,
+  safeSendControl,
+  sendChunkSlices,
+  type DocBeamSession,
   type FileEndMessage,
   type FileStartMessage,
   type QueueMetaMessage,
@@ -93,12 +97,15 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   const native = isNativeApp();
 
   const [roomCode, setRoomCode] = useState<string>(() => generateRoomCode());
+  const [roomEpoch, setRoomEpoch] = useState<number>(0);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedTarget, setCopiedTarget] = useState<'code' | 'link' | null>(null);
 
   const [queue, setQueue] = useState<QueuedFile[]>([]);
   const [status, setStatus] = useState<TransferStatus>('waiting');
+  const [route, setRoute] = useState<ConnectionRoute>(null);
   const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [autoPauseEnabled, setAutoPauseEnabled] = useState<boolean>(() => getAutoPauseSlow());
   const [notice, setNotice] = useState<string | null>(null);
   const [progress, setProgress] = useState<TransferProgress | null>(null);
   const [doneSummary, setDoneSummary] = useState<{
@@ -108,8 +115,8 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   } | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
-  const peerRef = useRef<Peer | null>(null);
-  const connRef = useRef<DataConnection | null>(null);
+  const sessionRef = useRef<DocBeamSession | null>(null);
+  const connectedPeerIdRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wakeLockRef = useRef(createWakeLockController());
 
@@ -120,6 +127,7 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   const totalBytesRef = useRef<number>(0);
   const startedAtRef = useRef<number>(0);
   const startQueueBytesRef = useRef<number>(0);
+  const latestQueueBytesRef = useRef<number>(0);
   const rawBytesSentRef = useRef<number>(0);
   const wireBytesSentRef = useRef<number>(0);
   const verifiedBlocksRef = useRef<number>(0);
@@ -127,9 +135,15 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   const abortedRef = useRef<boolean>(false);
   const pausedRef = useRef<boolean>(false);
   const transferringRef = useRef<boolean>(false);
+  const batchCompletedRef = useRef<boolean>(false);
   const sendingFileLoopRef = useRef<boolean>(false);
+  const relayErroredRef = useRef<boolean>(false);
+  const speedSamplesRef = useRef<Array<{ t: number; bytes: number }>>([]);
+  const slowSinceRef = useRef<number | null>(null);
+  const autoPauseEnabledRef = useRef<boolean>(autoPauseEnabled);
   const tRef = useRef(t);
   tRef.current = t;
+  autoPauseEnabledRef.current = autoPauseEnabled;
 
   const formattedCode = formatRoomCode(roomCode);
   const shareUrl = buildShareUrl(roomCode, native ? publicUrl : undefined);
@@ -164,47 +178,64 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
     }
   }, []);
 
-  const sendFileStartForIndex = useCallback(async (conn: DataConnection, fileIndex: number) => {
-    const items = queueRef.current;
-    if (abortedRef.current || !conn.open || fileIndex >= items.length) return;
-
-    const file = items[fileIndex].file;
-    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-    const totalBlocks = getTotalBlocks(totalChunks);
-
-    let compressed = compressedMapRef.current.get(fileIndex);
-    if (compressed === undefined) {
-      compressed = await probeLosslessCompression(file);
-      compressedMapRef.current.set(fileIndex, compressed);
-    }
-
-    if (abortedRef.current || !conn.open) return;
-
-    currentFileIndexRef.current = fileIndex;
-    verifiedBlocksRef.current = 0;
-
-    const startMsg: FileStartMessage = {
-      type: 'FILE_START',
-      queueId: queueIdRef.current,
-      fileIndex,
-      name: file.name,
-      size: file.size,
-      mime: file.type || 'application/octet-stream',
-      totalChunks,
-      totalBlocks,
-      compressed,
-    };
-    safeSend(conn, startMsg);
+  const triggerPause = useCallback((pauseNotice?: string) => {
+    if (pausedRef.current) return;
+    pausedRef.current = true;
+    slowSinceRef.current = null;
+    setIsPaused(true);
+    if (pauseNotice) setNotice(pauseNotice);
+    void safeSendControl(sessionRef.current, connectedPeerIdRef.current, { type: 'PAUSE' });
+    void wakeLockRef.current.release();
+    setStatus('paused');
   }, []);
 
-  const beginQueueHandshake = useCallback(
-    async (conn: DataConnection) => {
+  const sendFileStartForIndex = useCallback(
+    async (session: DocBeamSession, peerId: string, fileIndex: number) => {
       const items = queueRef.current;
-      if (!conn.open || items.length === 0) return;
+      if (abortedRef.current || connectedPeerIdRef.current !== peerId || fileIndex >= items.length) {
+        return;
+      }
+
+      const file = items[fileIndex].file;
+      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      const totalBlocks = getTotalBlocks(totalChunks);
+
+      let compressed = compressedMapRef.current.get(fileIndex);
+      if (compressed === undefined) {
+        compressed = await probeLosslessCompression(file);
+        compressedMapRef.current.set(fileIndex, compressed);
+      }
+
+      if (abortedRef.current || connectedPeerIdRef.current !== peerId) return;
+
+      currentFileIndexRef.current = fileIndex;
+      verifiedBlocksRef.current = 0;
+
+      const startMsg: FileStartMessage = {
+        type: 'FILE_START',
+        queueId: queueIdRef.current,
+        fileIndex,
+        name: file.name,
+        size: file.size,
+        mime: file.type || 'application/octet-stream',
+        totalChunks,
+        totalBlocks,
+        compressed,
+      };
+      await safeSendControl(session, peerId, startMsg);
+    },
+    []
+  );
+
+  const beginQueueHandshake = useCallback(
+    async (session: DocBeamSession, peerId: string) => {
+      const items = queueRef.current;
+      if (connectedPeerIdRef.current !== peerId || items.length === 0) return;
 
       abortedRef.current = false;
       pausedRef.current = false;
       transferringRef.current = true;
+      batchCompletedRef.current = false;
       setIsPaused(false);
       setNotice(null);
       setDoneSummary(null);
@@ -214,8 +245,12 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
       currentFileIndexRef.current = 0;
       priorBytesRef.current = 0;
       totalBytesRef.current = items.reduce((sum, q) => sum + q.file.size, 0);
-      startedAtRef.current = Date.now();
+      const now = Date.now();
+      startedAtRef.current = now;
       startQueueBytesRef.current = 0;
+      latestQueueBytesRef.current = 0;
+      speedSamplesRef.current = [{ t: now, bytes: 0 }];
+      slowSinceRef.current = null;
       rawBytesSentRef.current = 0;
       wireBytesSentRef.current = 0;
       verifiedBlocksRef.current = 0;
@@ -230,17 +265,19 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
         totalFiles: items.length,
         totalBytes: totalBytesRef.current,
       };
-      safeSend(conn, queueMeta);
+      await safeSendControl(session, peerId, queueMeta);
 
-      await sendFileStartForIndex(conn, 0);
+      await sendFileStartForIndex(session, peerId, 0);
     },
     [sendFileStartForIndex]
   );
 
   const streamSingleFileFromChunk = useCallback(
-    async (conn: DataConnection, fileIndex: number, startChunk: number) => {
+    async (session: DocBeamSession, peerId: string, fileIndex: number, startChunk: number) => {
       const items = queueRef.current;
-      if (abortedRef.current || !conn.open || fileIndex >= items.length) return;
+      if (abortedRef.current || connectedPeerIdRef.current !== peerId || fileIndex >= items.length) {
+        return;
+      }
       if (sendingFileLoopRef.current) return;
 
       const file = items[fileIndex].file;
@@ -250,49 +287,50 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
       const compressed = compressedMapRef.current.get(fileIndex) ?? false;
 
       sendingFileLoopRef.current = true;
+      const hasher = createAsyncSha256Hasher();
       try {
-        const hasher = createSha256Hasher();
         if (safeStart > 0) {
           for (let i = 0; i < safeStart; i++) {
-            if (abortedRef.current || !conn.open) return;
+            if (abortedRef.current || connectedPeerIdRef.current !== peerId) return;
             const offset = i * CHUNK_SIZE;
             const end = Math.min(offset + CHUNK_SIZE, file.size);
             const rawSlice = new Uint8Array(await file.slice(offset, end).arrayBuffer());
             hasher.update(rawSlice);
           }
-          startQueueBytesRef.current =
+          const resumedBytes =
             priorBytesRef.current + Math.min(safeStart * CHUNK_SIZE, file.size);
-          startedAtRef.current = Date.now();
+          const now = Date.now();
+          startQueueBytesRef.current = resumedBytes;
+          latestQueueBytesRef.current = resumedBytes;
+          startedAtRef.current = now;
+          speedSamplesRef.current = [{ t: now, bytes: resumedBytes }];
+          slowSinceRef.current = null;
         }
 
         let lastEmitMs = 0;
         let fileBytesSent = Math.min(safeStart * CHUNK_SIZE, file.size);
 
         if (file.size === 0 && safeStart === 0) {
-          safeSend(conn, {
-            type: 'CHUNK',
-            queueId: queueIdRef.current,
+          const ok = await sendChunkSlices(
+            session,
+            peerId,
+            queueIdRef.current,
             fileIndex,
-            chunkIndex: 0,
-            buffer: new ArrayBuffer(0),
-          });
+            0,
+            new Uint8Array(0),
+            () => abortedRef.current || connectedPeerIdRef.current !== peerId
+          );
+          if (!ok) return;
         } else {
           for (let chunkIndex = safeStart; chunkIndex < totalChunks; chunkIndex++) {
             await waitWhilePaused();
-            if (abortedRef.current || !conn.open) return;
-
-            await waitForBackpressureDrain(conn, () => abortedRef.current || pausedRef.current);
-            if (pausedRef.current) {
-              chunkIndex -= 1;
-              continue;
-            }
-            if (abortedRef.current || !conn.open) return;
+            if (abortedRef.current || connectedPeerIdRef.current !== peerId) return;
 
             const offset = chunkIndex * CHUNK_SIZE;
             const end = Math.min(offset + CHUNK_SIZE, file.size);
             const rawBytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
 
-            if (abortedRef.current || !conn.open) return;
+            if (abortedRef.current || connectedPeerIdRef.current !== peerId) return;
 
             hasher.update(rawBytes);
 
@@ -300,18 +338,36 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
             rawBytesSentRef.current += rawBytes.byteLength;
             wireBytesSentRef.current += wireBytes.byteLength;
 
-            safeSend(conn, {
-              type: 'CHUNK',
-              queueId: queueIdRef.current,
+            const ok = await sendChunkSlices(
+              session,
+              peerId,
+              queueIdRef.current,
               fileIndex,
               chunkIndex,
-              buffer: toExactArrayBuffer(wireBytes),
-            });
+              wireBytes,
+              () => abortedRef.current || connectedPeerIdRef.current !== peerId
+            );
+            if (!ok) return;
 
             fileBytesSent = end;
+            const queueBytesDone = Math.min(
+              priorBytesRef.current + fileBytesSent,
+              totalBytesRef.current
+            );
+            latestQueueBytesRef.current = queueBytesDone;
+
             const now = Date.now();
             if (now - lastEmitMs >= 80 || chunkIndex === totalChunks - 1) {
               lastEmitMs = now;
+              speedSamplesRef.current.push({ t: now, bytes: queueBytesDone });
+              const cutoff = now - 3500;
+              while (
+                speedSamplesRef.current.length > 2 &&
+                speedSamplesRef.current[0].t < cutoff
+              ) {
+                speedSamplesRef.current.shift();
+              }
+
               setProgress(
                 computeQueueProgress({
                   fileIndex,
@@ -334,90 +390,110 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
           }
         }
 
-        if (abortedRef.current || !conn.open) return;
+        if (abortedRef.current || connectedPeerIdRef.current !== peerId) return;
+
+        const hex = await hasher.digest();
+        if (abortedRef.current || connectedPeerIdRef.current !== peerId) return;
 
         const fileEnd: FileEndMessage = {
           type: 'FILE_END',
           queueId: queueIdRef.current,
           fileIndex,
-          sha256: hasher.hex(),
+          sha256: hex,
         };
-        safeSend(conn, fileEnd);
+        await safeSendControl(session, peerId, fileEnd);
+      } catch (err) {
+        if (!abortedRef.current && connectedPeerIdRef.current === peerId) {
+          setNotice(err instanceof Error ? err.message : tRef.current.connFailed);
+          setStatus('error');
+        }
       } finally {
+        hasher.dispose();
         sendingFileLoopRef.current = false;
       }
     },
     [waitWhilePaused]
   );
 
-  // Immediately initialize PeerJS sender room on mount
+  // Immediately initialize multi-relay MQTT WebRTC sender room on mount / code change / recovery
   useEffect(() => {
     let disposed = false;
+    let routeTimers: number[] = [];
+    relayErroredRef.current = false;
     setNotice(null);
+    setRoute(null);
     setStatus('waiting');
 
-    const peer = new Peer(roomCodeToPeerId(roomCode), getPeerOptions());
-    peerRef.current = peer;
+    const scheduleRouteDetection = (session: DocBeamSession, peerId: string) => {
+      routeTimers.forEach((id) => window.clearTimeout(id));
+      routeTimers = [];
+      const check = () => {
+        if (disposed || connectedPeerIdRef.current !== peerId) return;
+        const pc = session.room.getPeers()[peerId]?.connection;
+        void detectConnectionRoute(pc).then((detected) => {
+          if (!disposed && connectedPeerIdRef.current === peerId && detected) {
+            setRoute(detected);
+          }
+        });
+      };
+      check();
+      routeTimers.push(window.setTimeout(check, 1000));
+      routeTimers.push(window.setTimeout(check, 3000));
+    };
 
-    peer.on('open', () => {
-      if (disposed) return;
-      if (!connRef.current?.open) {
-        setStatus('waiting');
-      }
-    });
-
-    peer.on('connection', (conn) => {
+    void openDocBeamRoom(roomCode).then((session) => {
       if (disposed) {
-        conn.close();
+        session.leave();
         return;
       }
+      sessionRef.current = session;
 
-      if (connRef.current && connRef.current !== conn) {
-        abortedRef.current = true;
-        try {
-          connRef.current.close();
-        } catch {
-          // Ignore
+      session.room.onPeerJoin(({ peerId }) => {
+        if (disposed) return;
+
+        if (connectedPeerIdRef.current && connectedPeerIdRef.current !== peerId) {
+          abortedRef.current = true;
         }
-      }
 
-      connRef.current = conn;
-      abortedRef.current = false;
-      setNotice(null);
-      setStatus('connecting');
-
-      conn.on('open', () => {
-        if (disposed || connRef.current !== conn) return;
+        connectedPeerIdRef.current = peerId;
+        abortedRef.current = false;
+        setNotice(null);
+        setRoute(null);
         setStatus('connected');
-        if (queueRef.current.length > 0 && !transferringRef.current) {
-          void beginQueueHandshake(conn);
+        scheduleRouteDetection(session, peerId);
+
+        if (
+          queueRef.current.length > 0 &&
+          !transferringRef.current &&
+          !batchCompletedRef.current
+        ) {
+          void beginQueueHandshake(session, peerId);
         } else if (queueRef.current.length > 0 && transferringRef.current) {
           pausedRef.current = false;
           setIsPaused(false);
           setStatus('transferring');
           void wakeLockRef.current.acquire();
-          void sendFileStartForIndex(conn, currentFileIndexRef.current);
+          void sendFileStartForIndex(session, peerId, currentFileIndexRef.current);
         }
       });
 
-      conn.on('data', (raw: unknown) => {
-        if (disposed || connRef.current !== conn || !isProtocolMessage(raw)) return;
+      session.ctrlAction.onMessage((raw, ctx) => {
+        if (disposed || ctx.peerId !== connectedPeerIdRef.current || !isControlMessage(raw)) {
+          return;
+        }
 
         if (raw.type === 'CANCEL') {
           abortedRef.current = true;
           pausedRef.current = false;
           transferringRef.current = false;
+          batchCompletedRef.current = false;
+          connectedPeerIdRef.current = null;
+          setRoute(null);
           setIsPaused(false);
           setProgress(null);
           setNotice(raw.reason || tRef.current.cancelledByReceiver);
           void wakeLockRef.current.release();
           setStatus('cancelled');
-          try {
-            conn.close();
-          } catch {
-            // Ignore
-          }
-          connRef.current = null;
           return;
         }
 
@@ -426,14 +502,16 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
             return;
           }
           verifiedBlocksRef.current = raw.verifiedBlocks;
-          setProgress((prev) => (prev ? { ...prev, verifiedBlocks: raw.verifiedBlocks } : prev));
+          setProgress((prev) =>
+            prev ? { ...prev, verifiedBlocks: raw.verifiedBlocks } : prev
+          );
           return;
         }
 
         if (raw.type === 'RESUME_FROM') {
           if (raw.queueId !== queueIdRef.current) return;
           verifiedBlocksRef.current = raw.blockIndex;
-          void streamSingleFileFromChunk(conn, raw.fileIndex, raw.chunkIndex);
+          void streamSingleFileFromChunk(session, ctx.peerId, raw.fileIndex, raw.chunkIndex);
           return;
         }
 
@@ -450,10 +528,13 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
             priorBytesRef.current += fileItem.file.size;
             const nextIndex = raw.fileIndex + 1;
             if (nextIndex < items.length) {
-              void sendFileStartForIndex(conn, nextIndex);
+              void sendFileStartForIndex(session, ctx.peerId, nextIndex);
             } else {
+              // Keep-alive session: keep room and peer open for "Send More Files"
               transferringRef.current = false;
+              batchCompletedRef.current = true;
               pausedRef.current = false;
+              slowSinceRef.current = null;
               setIsPaused(false);
               setProgress(null);
               void wakeLockRef.current.release();
@@ -468,9 +549,10 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
         }
       });
 
-      conn.on('close', () => {
-        if (disposed || connRef.current !== conn) return;
-        connRef.current = null;
+      session.room.onPeerLeave(({ peerId }) => {
+        if (disposed || peerId !== connectedPeerIdRef.current) return;
+        connectedPeerIdRef.current = null;
+        setRoute(null);
         void wakeLockRef.current.release();
         if (transferringRef.current && !abortedRef.current) {
           abortedRef.current = true;
@@ -481,47 +563,100 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
         }
       });
 
-      conn.on('error', () => {
-        if (disposed || connRef.current !== conn) return;
-        abortedRef.current = true;
-        void wakeLockRef.current.release();
-        if (transferringRef.current) {
-          setStatus('paused');
-          setNotice(tRef.current.connInterruptedWait);
-        } else {
-          setStatus('error');
+      session.room.onError((err) => {
+        if (disposed) return;
+        if (err.code === 'relay-failed') {
+          relayErroredRef.current = true;
+          if (!connectedPeerIdRef.current && !transferringRef.current) {
+            setNotice(tRef.current.signalingError);
+            setStatus('error');
+          }
+          return;
+        }
+        if (err.code === 'peer-connect-failed' && !transferringRef.current) {
           setNotice(tRef.current.connFailed);
+          setStatus('error');
         }
       });
     });
 
-    peer.on('error', (err: { type?: string; message?: string }) => {
-      if (disposed) return;
-      if (err.type === 'unavailable-id') {
-        // Silently regenerate a fresh random 6-digit code and retry
-        setRoomCode(generateRoomCode());
-        return;
-      }
-      setNotice(err.message || tRef.current.signalingError);
-      setStatus('error');
-    });
-
     return () => {
       disposed = true;
+      routeTimers.forEach((id) => window.clearTimeout(id));
       abortedRef.current = true;
       pausedRef.current = false;
       transferringRef.current = false;
+      connectedPeerIdRef.current = null;
       void wakeLockRef.current.release();
-      try {
-        connRef.current?.close();
-      } catch {
-        // Ignore
-      }
-      connRef.current = null;
-      peer.destroy();
-      peerRef.current = null;
+      sessionRef.current?.leave();
+      sessionRef.current = null;
     };
-  }, [beginQueueHandshake, roomCode, sendFileStartForIndex, streamSingleFileFromChunk]);
+  }, [beginQueueHandshake, roomCode, roomEpoch, sendFileStartForIndex, streamSingleFileFromChunk]);
+
+  // Wake / network recovery: verify idle sender room is still alive and rejoin cleanly if dropped
+  useEffect(() => {
+    const verifySenderRoom = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (connectedPeerIdRef.current || transferringRef.current) return;
+      if (!sessionRef.current || relayErroredRef.current || !hasLiveRelaySocket()) {
+        relayErroredRef.current = false;
+        setRoomEpoch((prev) => prev + 1);
+      }
+    };
+
+    window.addEventListener('online', verifySenderRoom);
+    document.addEventListener('visibilitychange', verifySenderRoom);
+    return () => {
+      window.removeEventListener('online', verifySenderRoom);
+      document.removeEventListener('visibilitychange', verifySenderRoom);
+    };
+  }, []);
+
+  // Auto-pause if rolling speed stays under 250 KB/s for 10 continuous seconds
+  useEffect(() => {
+    if (status !== 'transferring' || isPaused) {
+      slowSinceRef.current = null;
+      return;
+    }
+
+    const intervalId = window.setInterval(() => {
+      if (pausedRef.current || abortedRef.current || !autoPauseEnabledRef.current) {
+        slowSinceRef.current = null;
+        return;
+      }
+
+      const now = Date.now();
+      if (now - startedAtRef.current < 3000) {
+        slowSinceRef.current = null;
+        return;
+      }
+
+      const samples = speedSamplesRef.current;
+      const latestBytes = latestQueueBytesRef.current;
+      samples.push({ t: now, bytes: latestBytes });
+      const cutoff = now - 3500;
+      while (samples.length > 2 && samples[0].t < cutoff) {
+        samples.shift();
+      }
+
+      const oldest = samples[0];
+      const dtSec = oldest ? (now - oldest.t) / 1000 : 0;
+      if (dtSec < 1) return;
+
+      const rollingBps = Math.max(0, latestBytes - oldest.bytes) / dtSec;
+      if (rollingBps < SLOW_SPEED_THRESHOLD_BPS) {
+        if (slowSinceRef.current === null) {
+          slowSinceRef.current = now;
+        } else if (now - slowSinceRef.current >= SLOW_SPEED_DURATION_MS) {
+          triggerPause(tRef.current.autoPausedSlowNotice);
+        }
+      } else {
+        slowSinceRef.current = null;
+      }
+    }, 1000);
+
+    return () => window.clearInterval(intervalId);
+  }, [isPaused, status, triggerPause]);
 
   const handleAddFiles = useCallback((fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -536,6 +671,7 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
     setQueue((prev) => [...prev, ...additions]);
     setDoneSummary(null);
     setNotice(null);
+    batchCompletedRef.current = false;
   }, []);
 
   const handleRemoveFile = useCallback((id: string) => {
@@ -544,48 +680,58 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
 
   const handleRegenerateCode = useCallback(() => {
     if (transferringRef.current) return;
+    batchCompletedRef.current = false;
     setNotice(null);
+    setDoneSummary(null);
+    setRoute(null);
     setRoomCode(generateRoomCode());
   }, []);
 
+  const handleToggleAutoPause = useCallback(() => {
+    setAutoPauseEnabled((prev) => {
+      const next = !prev;
+      setAutoPauseSlow(next);
+      if (!next) slowSinceRef.current = null;
+      return next;
+    });
+  }, []);
+
   const handleTogglePause = useCallback(() => {
-    const conn = connRef.current;
     if (!pausedRef.current) {
-      pausedRef.current = true;
-      setIsPaused(true);
-      safeSend(conn, { type: 'PAUSE' });
-      void wakeLockRef.current.release();
-      setStatus('paused');
+      triggerPause();
     } else {
       pausedRef.current = false;
+      slowSinceRef.current = null;
+      setNotice(null);
       setIsPaused(false);
-      startedAtRef.current = Date.now();
+      const now = Date.now();
+      startedAtRef.current = now;
+      speedSamplesRef.current = [{ t: now, bytes: latestQueueBytesRef.current }];
       setProgress((prev) => {
         if (prev) startQueueBytesRef.current = prev.queueBytesDone;
         return prev;
       });
-      safeSend(conn, { type: 'RESUME' });
+      void safeSendControl(sessionRef.current, connectedPeerIdRef.current, { type: 'RESUME' });
       void wakeLockRef.current.acquire();
       setStatus('transferring');
     }
-  }, []);
+  }, [triggerPause]);
 
   const handleCancelSending = useCallback(() => {
     abortedRef.current = true;
     pausedRef.current = false;
     transferringRef.current = false;
+    batchCompletedRef.current = false;
+    slowSinceRef.current = null;
     setIsPaused(false);
     void wakeLockRef.current.release();
-    const conn = connRef.current;
-    if (conn && conn.open) {
-      safeSend(conn, { type: 'CANCEL', reason: t.cancelledBySender });
-      try {
-        conn.close();
-      } catch {
-        // Ignore
-      }
+    const session = sessionRef.current;
+    const peerId = connectedPeerIdRef.current;
+    if (session && peerId) {
+      void safeSendControl(session, peerId, { type: 'CANCEL', reason: t.cancelledBySender });
     }
-    connRef.current = null;
+    connectedPeerIdRef.current = null;
+    setRoute(null);
     setProgress(null);
     setDoneSummary(null);
     setNotice(t.transferCancelled);
@@ -631,10 +777,21 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   }, [formattedCode, handleCopyText, shareUrl, t.sixDigitCode]);
 
   const handleStartManualSend = useCallback(() => {
-    if (isConnectionOpen(connRef.current) && queueRef.current.length > 0) {
-      void beginQueueHandshake(connRef.current);
+    const session = sessionRef.current;
+    const peerId = connectedPeerIdRef.current;
+    if (session && peerId && queueRef.current.length > 0) {
+      void beginQueueHandshake(session, peerId);
     }
   }, [beginQueueHandshake]);
+
+  const handleSendMoreFiles = useCallback(() => {
+    batchCompletedRef.current = false;
+    setQueue([]);
+    setDoneSummary(null);
+    setNotice(null);
+    setStatus(connectedPeerIdRef.current ? 'connected' : 'waiting');
+    fileInputRef.current?.click();
+  }, []);
 
   const statusPill: Record<TransferStatus, { label: string; dot: string; style: string }> = {
     idle: { label: t.statusWaitingReceiver, dot: 'bg-[#D97706]', style: 'bg-[#FEF3C7]/70 text-[#92400E]' },
@@ -649,10 +806,21 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   };
   const pill = statusPill[status];
 
+  const routeLabel =
+    route === 'wifi'
+      ? t.routeWifi
+      : route === 'direct'
+        ? t.routeDirect
+        : route === 'relay'
+          ? t.routeRelay
+          : null;
+
   const totalQueueBytes = queue.reduce((sum, item) => sum + item.file.size, 0);
   const isActivelyTransferring =
     status === 'transferring' || status === 'connecting' || status === 'paused';
-  const receiverConnected = status === 'connected' && isConnectionOpen(connRef.current);
+  const receiverConnected =
+    Boolean(connectedPeerIdRef.current) &&
+    (status === 'connected' || status === 'completed');
 
   return (
     <div className="min-h-dvh bg-[#F7F5F0] text-[#1C1917]">
@@ -672,12 +840,19 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
             <h1 className="text-lg font-bold tracking-tight text-[#1C1917]">{t.sendTitle}</h1>
           </div>
 
-          <span
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${pill.style}`}
-          >
-            <span className={`h-1.5 w-1.5 rounded-full ${pill.dot}`} />
-            {pill.label}
-          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {routeLabel && connectedPeerIdRef.current && (
+              <span className="rounded-full border border-[#E5E0D8] bg-white px-2 py-0.5 text-[10px] font-medium text-[#78716C]">
+                {routeLabel}
+              </span>
+            )}
+            <span
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${pill.style}`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${pill.dot}`} />
+              {pill.label}
+            </span>
+          </div>
         </header>
 
         <input
@@ -784,13 +959,34 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
                   </>
                 )}
 
+                <label className="mt-3 flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-[#ECE7DE] bg-[#FAF9F6] px-3 py-2">
+                  <span className="text-[11px] font-medium text-[#57534E]">
+                    {t.autoPauseSlow}
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoPauseEnabled}
+                    onClick={handleToggleAutoPause}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+                      autoPauseEnabled ? 'bg-[#B45309]' : 'bg-[#D6D0C5]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                        autoPauseEnabled ? 'translate-x-4.5' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </label>
+
                 {notice && <p className="mt-3 text-xs text-[#78716C]">{notice}</p>}
               </section>
 
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  disabled={status === 'connecting' || !connRef.current?.open}
+                  disabled={status === 'connecting' || !connectedPeerIdRef.current}
                   onClick={handleTogglePause}
                   className="flex min-h-12 items-center justify-center gap-2 rounded-xl border border-[#E5E0D8] bg-white px-4 text-sm font-semibold text-[#1C1917] transition active:bg-[#F3EFE8] disabled:opacity-45"
                 >
@@ -820,10 +1016,36 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
           ) : (
             <>
               {/* Receiver Connected Banner when no files selected yet */}
-              {receiverConnected && queue.length === 0 && (
+              {receiverConnected && queue.length === 0 && !doneSummary && (
                 <div className="flex items-center gap-2 rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-3 text-xs font-semibold text-[#15803D]">
                   <ShieldCheck className="h-4 w-4 shrink-0" />
                   {t.receiverConnectedBanner}
+                </div>
+              )}
+
+              {doneSummary && (
+                <div className="space-y-2.5 rounded-2xl border border-[#BBF7D0] bg-[#F0FDF4] p-4 text-[#15803D]">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-semibold">
+                      <ShieldCheck className="h-4 w-4 shrink-0" />
+                      {t.sentSummary} {doneSummary.files}{' '}
+                      {doneSummary.files === 1 ? t.fileSingular : t.filePlural} •{' '}
+                      {formatBytes(doneSummary.bytes)}
+                    </span>
+                    {doneSummary.savedBytes > 1024 && (
+                      <span className="font-mono-tabular text-[11px]">
+                        −{formatBytes(doneSummary.savedBytes)} {t.packedLabel}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSendMoreFiles}
+                    className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#15803D] px-4 text-sm font-semibold text-white transition active:bg-[#166534]"
+                  >
+                    <FilePlus2 className="h-4 w-4" />
+                    {t.sendMoreFiles}
+                  </button>
                 </div>
               )}
 
@@ -1009,22 +1231,6 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
                   </button>
                 </div>
               </section>
-
-              {doneSummary && (
-                <div className="flex items-center justify-between rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 text-xs text-[#15803D]">
-                  <span className="inline-flex items-center gap-1.5 font-semibold">
-                    <ShieldCheck className="h-4 w-4" />
-                    {t.sentSummary} {doneSummary.files}{' '}
-                    {doneSummary.files === 1 ? t.fileSingular : t.filePlural} •{' '}
-                    {formatBytes(doneSummary.bytes)}
-                  </span>
-                  {doneSummary.savedBytes > 1024 && (
-                    <span className="font-mono-tabular text-[11px]">
-                      −{formatBytes(doneSummary.savedBytes)} {t.packedLabel}
-                    </span>
-                  )}
-                </div>
-              )}
 
               {notice && (
                 <div className="rounded-xl border border-[#E5E0D8] bg-white px-3.5 py-2.5 text-center text-xs font-medium text-[#57534E]">

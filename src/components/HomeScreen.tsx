@@ -6,9 +6,11 @@ interface HomeScreenProps {
   lang: LangCode;
   settingsOpen: boolean;
   publicUrl: string;
+  turnUrl: string;
   onToggleSettings: () => void;
   onSelectLang: (lang: LangCode) => void;
   onPublicUrlChange: (url: string) => void;
+  onTurnUrlChange: (url: string) => void;
   onChooseSend: () => void;
   onChooseReceive: () => void;
 }
@@ -18,9 +20,11 @@ export function HomeScreen({
   lang,
   settingsOpen,
   publicUrl,
+  turnUrl,
   onToggleSettings,
   onSelectLang,
   onPublicUrlChange,
+  onTurnUrlChange,
   onChooseSend,
   onChooseReceive,
 }: HomeScreenProps) {
@@ -79,6 +83,25 @@ export function HomeScreen({
               />
               <p className="mt-1.5 text-[10px] leading-snug text-[#78716C]">
                 {t.receiverWebUrlHint}
+              </p>
+
+              <label
+                htmlFor="home-turn-url"
+                className="mt-3 mb-1.5 block text-[11px] font-semibold text-[#57534E]"
+              >
+                {t.turnRelayUrl}
+              </label>
+              <input
+                id="home-turn-url"
+                type="url"
+                inputMode="url"
+                value={turnUrl}
+                onChange={(e) => onTurnUrlChange(e.target.value)}
+                placeholder="https://example.com/turn"
+                className="font-mono-tabular w-full rounded-lg border border-[#D6D0C5] bg-[#FAF9F6] px-2.5 py-2 text-xs text-[#1C1917] outline-none focus:border-[#B45309] focus:bg-white"
+              />
+              <p className="mt-1.5 text-[10px] leading-snug text-[#78716C]">
+                {t.turnRelayUrlHint}
               </p>
             </div>
           )}

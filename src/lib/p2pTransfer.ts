@@ -1,12 +1,24 @@
 import { unzlibSync, zlibSync } from 'fflate';
 import { sha256 } from 'js-sha256';
-import type { DataConnection } from 'peerjs';
+import {
+  getRelaySockets,
+  joinRoom,
+  type MessageAction,
+  type Room,
+} from '@trystero-p2p/mqtt';
+import {
+  APP_ID,
+  MQTT_RELAY_URLS,
+  getRoomId,
+  resolveIceServers,
+} from './p2pConfig';
 
-export const CHUNK_SIZE = 64 * 1024; // 64 KB frame size
+export const CHUNK_SIZE = 64 * 1024; // 64 KB logical chunk size
+export const WIRE_SLICE_SIZE = 16000; // Fits inside Trystero's 16 KB inline frame (zero RTT handshake)
 export const BLOCK_SIZE = 4 * 1024 * 1024; // 4 MB logical block
 export const CHUNKS_PER_BLOCK = BLOCK_SIZE / CHUNK_SIZE; // 64 chunks per block
-export const MAX_BUFFERED_AMOUNT = 4 * 1024 * 1024; // 4 MB high-water mark
-export const LOW_BUFFERED_THRESHOLD = 1024 * 1024; // 1 MB low-water threshold
+export const SLOW_SPEED_THRESHOLD_BPS = 250 * 1024; // 250 KB/s
+export const SLOW_SPEED_DURATION_MS = 10_000; // 10 continuous seconds
 
 export type TransferStatus =
   | 'idle'
@@ -36,14 +48,6 @@ export interface FileStartMessage {
   totalChunks: number;
   totalBlocks: number;
   compressed: boolean;
-}
-
-export interface ChunkMessage {
-  type: 'CHUNK';
-  queueId: string;
-  fileIndex: number;
-  chunkIndex: number;
-  buffer: ArrayBuffer;
 }
 
 export interface BlockAckMessage {
@@ -89,10 +93,9 @@ export interface CancelMessage {
   reason?: string;
 }
 
-export type ProtocolMessage =
+export type ControlMessage =
   | QueueMetaMessage
   | FileStartMessage
-  | ChunkMessage
   | BlockAckMessage
   | AckMessage
   | FileEndMessage
@@ -100,6 +103,14 @@ export type ProtocolMessage =
   | PauseMessage
   | ResumeMessage
   | CancelMessage;
+
+export interface ChunkSliceMeta {
+  q: string; // queueId
+  f: number; // fileIndex
+  c: number; // chunkIndex
+  p: number; // slice part index
+  n: number; // total slice parts for this chunk
+}
 
 export interface TransferProgress {
   fileIndex: number;
@@ -120,10 +131,278 @@ export interface TransferProgress {
   totalBlocks: number;
 }
 
-export type Sha256Hasher = ReturnType<typeof sha256.create>;
+export interface DocBeamSession {
+  room: Room;
+  ctrlAction: MessageAction<ControlMessage>;
+  chunkAction: MessageAction<Uint8Array>;
+  leave: () => void;
+}
 
-export function createSha256Hasher(): Sha256Hasher {
-  return sha256.create();
+export async function openDocBeamRoom(roomCode: string): Promise<DocBeamSession> {
+  const iceServers = await resolveIceServers();
+  const room = joinRoom(
+    {
+      appId: APP_ID,
+      password: roomCode,
+      maxUsers: 2,
+      identity: 'none',
+      rtcConfig: {
+        iceTransportPolicy: 'all',
+        iceServers,
+      },
+      relayConfig: {
+        urls: MQTT_RELAY_URLS,
+        redundancy: MQTT_RELAY_URLS.length,
+        warnOnRelayFailure: false,
+      },
+    },
+    getRoomId(roomCode)
+  );
+
+  const ctrlAction = room.makeAction<ControlMessage>('ctrl');
+  const chunkAction = room.makeAction<Uint8Array>('chunk');
+
+  let left = false;
+  const leave = () => {
+    if (left) return;
+    left = true;
+    try {
+      void room.leave();
+    } catch {
+      // Ignore teardown errors
+    }
+  };
+
+  return { room, ctrlAction, chunkAction, leave };
+}
+
+/**
+ * Checks whether at least one MQTT signaling WebSocket is currently open or connecting.
+ */
+export function hasLiveRelaySocket(): boolean {
+  try {
+    const sockets = Object.values(getRelaySockets());
+    if (sockets.length === 0) return false;
+    return sockets.some(
+      (ws) => ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isControlMessage(value: unknown): value is ControlMessage {
+  if (!value || typeof value !== 'object') return false;
+  const type = (value as { type?: unknown }).type;
+  return (
+    type === 'QUEUE_META' ||
+    type === 'FILE_START' ||
+    type === 'BLOCK_ACK' ||
+    type === 'ACK' ||
+    type === 'FILE_END' ||
+    type === 'RESUME_FROM' ||
+    type === 'PAUSE' ||
+    type === 'RESUME' ||
+    type === 'CANCEL'
+  );
+}
+
+export function isChunkSliceMeta(value: unknown): value is ChunkSliceMeta {
+  if (!value || typeof value !== 'object') return false;
+  const m = value as Partial<ChunkSliceMeta>;
+  return (
+    typeof m.q === 'string' &&
+    typeof m.f === 'number' &&
+    typeof m.c === 'number' &&
+    typeof m.p === 'number' &&
+    typeof m.n === 'number' &&
+    m.n >= 1 &&
+    m.p >= 0 &&
+    m.p < m.n
+  );
+}
+
+export async function safeSendControl(
+  session: DocBeamSession | null,
+  peerId: string | null,
+  message: ControlMessage
+): Promise<boolean> {
+  if (!session || !peerId) return false;
+  try {
+    await session.ctrlAction.send(message, { target: peerId });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function sendChunkSlices(
+  session: DocBeamSession,
+  peerId: string,
+  queueId: string,
+  fileIndex: number,
+  chunkIndex: number,
+  wireBytes: Uint8Array,
+  shouldAbort: () => boolean
+): Promise<boolean> {
+  const totalSlices = Math.max(1, Math.ceil(wireBytes.byteLength / WIRE_SLICE_SIZE));
+  for (let p = 0; p < totalSlices; p++) {
+    if (shouldAbort()) return false;
+    const start = p * WIRE_SLICE_SIZE;
+    const end = Math.min(start + WIRE_SLICE_SIZE, wireBytes.byteLength);
+    const slice = wireBytes.subarray(start, end);
+    const metadata: ChunkSliceMeta = {
+      q: queueId,
+      f: fileIndex,
+      c: chunkIndex,
+      p,
+      n: totalSlices,
+    };
+    try {
+      await session.chunkAction.send(slice, {
+        target: peerId,
+        metadata: metadata as unknown as Record<string, string | number>,
+      });
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface AsyncSha256Hasher {
+  update(bytes: Uint8Array): void;
+  digest(): Promise<string>;
+  dispose(): void;
+}
+
+/**
+ * Creates an incremental SHA-256 hasher backed by a Vite Web Worker,
+ * with automatic fallback to main-thread js-sha256 if Workers are unavailable.
+ */
+export function createAsyncSha256Hasher(): AsyncSha256Hasher {
+  let worker: Worker | null = null;
+  let fallback = sha256.create();
+  let useFallback = false;
+  let fedWorker = false;
+  let workerFailed = false;
+  let nextReqId = 1;
+  const waiters = new Map<
+    number,
+    { resolve: (hex: string) => void; reject: (err: Error) => void }
+  >();
+
+  const handleWorkerFailure = () => {
+    workerFailed = true;
+    if (worker) {
+      try {
+        worker.terminate();
+      } catch {
+        // Ignore termination errors
+      }
+      worker = null;
+    }
+    if (!fedWorker) {
+      useFallback = true;
+      fallback = sha256.create();
+      for (const [id, waiter] of waiters) {
+        waiters.delete(id);
+        waiter.resolve(fallback.hex());
+      }
+      return;
+    }
+    const err = new Error('SHA-256 worker failed mid-file');
+    for (const [id, waiter] of waiters) {
+      waiters.delete(id);
+      waiter.reject(err);
+    }
+  };
+
+  if (typeof Worker !== 'undefined') {
+    try {
+      worker = new Worker(new URL('./hashWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      worker.onmessage = (
+        event: MessageEvent<{ type?: string; reqId?: number; hex?: string }>
+      ) => {
+        const msg = event.data;
+        if (
+          msg?.type === 'digest' &&
+          typeof msg.reqId === 'number' &&
+          typeof msg.hex === 'string'
+        ) {
+          const waiter = waiters.get(msg.reqId);
+          if (waiter) {
+            waiters.delete(msg.reqId);
+            waiter.resolve(msg.hex);
+          }
+        }
+      };
+      worker.onerror = () => {
+        handleWorkerFailure();
+      };
+      worker.postMessage({ type: 'init' });
+    } catch {
+      handleWorkerFailure();
+    }
+  } else {
+    useFallback = true;
+  }
+
+  return {
+    update(bytes: Uint8Array) {
+      if (bytes.byteLength === 0) return;
+      if (useFallback || (!worker && !workerFailed)) {
+        fallback.update(bytes);
+        return;
+      }
+      if (!worker) return;
+      try {
+        worker.postMessage({ type: 'update', data: bytes });
+        fedWorker = true;
+      } catch {
+        handleWorkerFailure();
+        if (useFallback) {
+          fallback.update(bytes);
+        }
+      }
+    },
+    digest(): Promise<string> {
+      if (useFallback) {
+        return Promise.resolve(fallback.hex());
+      }
+      if (!worker) {
+        return Promise.reject(new Error('SHA-256 worker unavailable'));
+      }
+      const reqId = nextReqId++;
+      return new Promise<string>((resolve, reject) => {
+        waiters.set(reqId, { resolve, reject });
+        try {
+          worker!.postMessage({ type: 'digest', reqId });
+        } catch {
+          waiters.delete(reqId);
+          handleWorkerFailure();
+          if (useFallback) {
+            resolve(fallback.hex());
+          } else {
+            reject(new Error('SHA-256 worker failed mid-file'));
+          }
+        }
+      });
+    },
+    dispose() {
+      waiters.clear();
+      if (worker) {
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore termination errors
+        }
+        worker = null;
+      }
+    },
+  };
 }
 
 export function getTotalBlocks(totalChunks: number): number {
@@ -145,59 +424,12 @@ export function countVerifiedBlocks(bitmap: Uint8Array): number {
   return count;
 }
 
-export function isProtocolMessage(value: unknown): value is ProtocolMessage {
-  if (!value || typeof value !== 'object') return false;
-  const type = (value as { type?: unknown }).type;
-  return (
-    type === 'QUEUE_META' ||
-    type === 'FILE_START' ||
-    type === 'CHUNK' ||
-    type === 'BLOCK_ACK' ||
-    type === 'ACK' ||
-    type === 'FILE_END' ||
-    type === 'RESUME_FROM' ||
-    type === 'PAUSE' ||
-    type === 'RESUME' ||
-    type === 'CANCEL'
-  );
-}
-
-export function isConnectionOpen(conn: DataConnection | null): conn is DataConnection {
-  return Boolean(conn && conn.open);
-}
-
-export function safeSend(conn: DataConnection | null, message: ProtocolMessage): boolean {
-  if (!conn || !conn.open) return false;
-  try {
-    conn.send(message);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function toExactArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  if (
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength &&
-    bytes.buffer instanceof ArrayBuffer
-  ) {
-    return bytes.buffer;
-  }
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return copy.buffer;
-}
-
-export async function normalizeIncomingBytes(
-  data: ArrayBuffer | ArrayBufferView | Blob
-): Promise<Uint8Array> {
+export function normalizeIncomingBytes(
+  data: ArrayBuffer | ArrayBufferView | Uint8Array
+): Uint8Array {
   if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
-  return new Uint8Array(await data.arrayBuffer());
+  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 }
 
 /**
@@ -223,58 +455,6 @@ export function compressChunk(raw: Uint8Array): Uint8Array {
 
 export function decompressChunk(packed: Uint8Array): Uint8Array {
   return unzlibSync(packed);
-}
-
-/**
- * High-water backpressure control: 4 MB high-water mark / 1 MB bufferedAmountLowThreshold.
- */
-export function waitForBackpressureDrain(
-  conn: DataConnection,
-  shouldAbort: () => boolean
-): Promise<void> {
-  const dc = conn.dataChannel as RTCDataChannel | undefined;
-  if (!dc || dc.bufferedAmount <= MAX_BUFFERED_AMOUNT) {
-    return Promise.resolve();
-  }
-
-  return new Promise((resolve) => {
-    let settled = false;
-    let timerId = 0;
-
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timerId);
-      try {
-        dc.removeEventListener('bufferedamountlow', onLow);
-      } catch {
-        // Ignore teardown errors on closed channel
-      }
-      resolve();
-    };
-
-    const onLow = () => {
-      if (dc.bufferedAmount <= LOW_BUFFERED_THRESHOLD || shouldAbort() || !conn.open) {
-        finish();
-      }
-    };
-
-    try {
-      dc.bufferedAmountLowThreshold = LOW_BUFFERED_THRESHOLD;
-      dc.addEventListener('bufferedamountlow', onLow);
-    } catch {
-      // Fallback to polling when bufferedamountlow is unavailable
-    }
-
-    const poll = () => {
-      if (shouldAbort() || !conn.open || dc.bufferedAmount <= LOW_BUFFERED_THRESHOLD) {
-        finish();
-        return;
-      }
-      timerId = window.setTimeout(poll, 25);
-    };
-    timerId = window.setTimeout(poll, 25);
-  });
 }
 
 export function computeQueueProgress(params: {
@@ -366,8 +546,11 @@ export function createWakeLockController(): WakeLockController {
     async acquire() {
       if (sentinel && !sentinel.released) return;
       if (requesting) return;
-      const wl = (navigator as Navigator & { wakeLock?: { request(type: 'screen'): Promise<WakeLockSentinelLike> } })
-        .wakeLock;
+      const wl = (
+        navigator as Navigator & {
+          wakeLock?: { request(type: 'screen'): Promise<WakeLockSentinelLike> };
+        }
+      ).wakeLock;
       if (!wl || typeof wl.request !== 'function') return;
 
       requesting = true;

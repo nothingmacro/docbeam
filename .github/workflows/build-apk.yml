@@ -29,6 +29,8 @@ jobs:
         run: npm install
 
       - name: Build web assets
+        env:
+          VITE_TURN_URL: ${{ secrets.VITE_TURN_URL }}
         run: npm run build
 
       - name: Generate Android project if missing
