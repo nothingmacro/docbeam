@@ -12,7 +12,6 @@ import {
   FileText,
   FileVideo,
   Pause,
-  PhoneOutgoing,
   Play,
   RefreshCw,
   Send,
@@ -24,7 +23,7 @@ import {
 } from 'lucide-react';
 import type { SavedContact, UserProfile } from '../lib/contacts';
 import { shareTextOrUrl } from '../lib/fileWriter';
-import { ringContact, type OutgoingRingHandle } from '../lib/inboxService';
+import { sendOfferToContact, type OutgoingOfferHandle } from '../lib/inboxService';
 import type { Strings } from '../lib/i18n';
 import {
   buildShareUrl,
@@ -116,7 +115,7 @@ export function SendPanel({
   const [roomCode, setRoomCode] = useState<string>(() => generateRoomCode());
   const [roomEpoch, setRoomEpoch] = useState<number>(0);
   const [roomActive, setRoomActive] = useState<boolean>(() => !isDirectContact);
-  const [isRinging, setIsRinging] = useState<boolean>(false);
+  const [isRequestSent, setIsRequestSent] = useState<boolean>(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedTarget, setCopiedTarget] = useState<'code' | 'link' | null>(null);
 
@@ -138,7 +137,7 @@ export function SendPanel({
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
   const sessionRef = useRef<DocBeamSession | null>(null);
-  const ringHandleRef = useRef<OutgoingRingHandle | null>(null);
+  const offerHandleRef = useRef<OutgoingOfferHandle | null>(null);
   const connectedPeerIdRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wakeLockRef = useRef(createWakeLockController());
@@ -179,20 +178,20 @@ export function SendPanel({
     queueRef.current = queue;
   }, [queue]);
 
-  // Stop outgoing ring helper
-  const stopRinging = useCallback((sendCancel: boolean) => {
-    if (ringHandleRef.current) {
-      ringHandleRef.current.cancel(sendCancel);
-      ringHandleRef.current = null;
+  // Stop outgoing offer request helper
+  const stopOffer = useCallback((sendCancel: boolean) => {
+    if (offerHandleRef.current) {
+      offerHandleRef.current.cancel(sendCancel);
+      offerHandleRef.current = null;
     }
-    setIsRinging(false);
+    setIsRequestSent(false);
   }, []);
 
   useEffect(() => {
     return () => {
-      stopRinging(true);
+      stopOffer(true);
     };
-  }, [stopRinging]);
+  }, [stopOffer]);
 
   // Generate QR code immediately whenever in Stranger mode
   useEffect(() => {
@@ -500,8 +499,8 @@ export function SendPanel({
           abortedRef.current = true;
         }
 
-        // Receiver answered — stop ringing inbox immediately
-        stopRinging(false);
+        // Receiver tapped Receive — stop outgoing offer request immediately
+        stopOffer(false);
 
         connectedPeerIdRef.current = peerId;
         abortedRef.current = false;
@@ -659,7 +658,7 @@ export function SendPanel({
     roomCode,
     roomEpoch,
     sendFileStartForIndex,
-    stopRinging,
+    stopOffer,
     streamSingleFileFromChunk,
   ]);
 
@@ -789,7 +788,7 @@ export function SendPanel({
   }, [triggerPause]);
 
   const handleCancelSending = useCallback(() => {
-    stopRinging(true);
+    stopOffer(true);
     abortedRef.current = true;
     pausedRef.current = false;
     transferringRef.current = false;
@@ -811,63 +810,69 @@ export function SendPanel({
     setDoneSummary(null);
     setNotice(t.transferCancelled);
     setStatus('cancelled');
-  }, [isDirectContact, stopRinging, t.cancelledBySender, t.transferCancelled]);
+  }, [isDirectContact, stopOffer, t.cancelledBySender, t.transferCancelled]);
 
-  const handleStartContactRing = useCallback(() => {
+  const handleStartContactOffer = useCallback(() => {
     const contact = targetContactRef.current;
     const items = queueRef.current;
     if (!contact || items.length === 0) return;
 
     const freshCode = generateRoomCode();
-    const totalSize = items.reduce((sum, item) => sum + item.file.size, 0);
+    const files = items.map((item) => ({
+      name: item.file.name,
+      size: item.file.size,
+    }));
+    const totalSize = files.reduce((sum, item) => sum + item.size, 0);
 
     batchCompletedRef.current = false;
     setDoneSummary(null);
     setNotice(null);
     setRoomCode(freshCode);
     setRoomActive(true);
-    setIsRinging(true);
+    setIsRequestSent(true);
     setStatus('waiting');
 
-    stopRinging(false);
-    setIsRinging(true);
+    stopOffer(false);
+    setIsRequestSent(true);
 
-    void ringContact(
+    void sendOfferToContact(
       contact.id,
       {
         fromId: profileRef.current.id,
         fromName: profileRef.current.name,
-        fileCount: items.length,
+        files,
+        fileCount: files.length,
         totalSize,
         sessionCode: freshCode,
+        sentAt: Date.now(),
       },
       {
-        onDeclined: () => {
-          ringHandleRef.current = null;
-          setIsRinging(false);
+        onDismissed: () => {
+          offerHandleRef.current = null;
+          setIsRequestSent(false);
           setRoomActive(false);
           setStatus('idle');
-          setNotice(`${contact.name} ${tRef.current.declinedSuffix}`);
+          setNotice(`${contact.name} ${tRef.current.dismissedSuffix}`);
         },
       }
     ).then((handle) => {
-      ringHandleRef.current = handle;
+      offerHandleRef.current = handle;
     });
-  }, [stopRinging]);
+  }, [stopOffer]);
 
-  const handleCancelRing = useCallback(() => {
-    stopRinging(true);
+  const handleCancelOffer = useCallback(() => {
+    stopOffer(true);
     setRoomActive(false);
     setStatus('idle');
     setNotice(null);
-  }, [stopRinging]);
+  }, [stopOffer]);
 
   const handleBackClick = useCallback(() => {
     const active =
-      isRinging || status === 'transferring' || status === 'paused' || status === 'connecting';
+      isRequestSent || status === 'transferring' || status === 'paused' || status === 'connecting';
     if (active) {
-      if (isRinging && !transferringRef.current) {
-        handleCancelRing();
+      if (isRequestSent && !transferringRef.current) {
+        handleCancelOffer();
       } else {
         const ok = window.confirm(t.confirmCancelBack);
         if (!ok) return;
@@ -875,7 +880,7 @@ export function SendPanel({
       }
     }
     onBack();
-  }, [handleCancelRing, handleCancelSending, isRinging, onBack, status, t.confirmCancelBack]);
+  }, [handleCancelOffer, handleCancelSending, isRequestSent, onBack, status, t.confirmCancelBack]);
 
   const handleCopyText = useCallback(async (text: string, target: 'code' | 'link') => {
     try {
@@ -911,9 +916,9 @@ export function SendPanel({
     if (session && peerId && queueRef.current.length > 0) {
       void beginQueueHandshake(session, peerId);
     } else if (isDirectContact && queueRef.current.length > 0) {
-      handleStartContactRing();
+      handleStartContactOffer();
     }
-  }, [beginQueueHandshake, handleStartContactRing, isDirectContact]);
+  }, [beginQueueHandshake, handleStartContactOffer, isDirectContact]);
 
   const handleSendMoreFiles = useCallback(() => {
     batchCompletedRef.current = false;
@@ -1001,16 +1006,16 @@ export function SendPanel({
         />
 
         <main className="space-y-4">
-          {/* Ringing Contact View */}
-          {isRinging && targetContact && !isActivelyTransferring ? (
+          {/* Quiet Inbox Request Sent View */}
+          {isRequestSent && targetContact && !isActivelyTransferring ? (
             <section className="rounded-2xl border border-[#E5E0D8] bg-white p-6 text-center shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
               <div className="mx-auto mb-3.5 flex h-16 w-16 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
-                <PhoneOutgoing className="h-7 w-7 animate-pulse" />
+                <Send className="h-7 w-7" />
               </div>
-              <h2 className="text-lg font-bold text-[#1C1917]">
-                {t.ringingPrefix} {targetContact.name}...
+              <h2 className="text-base font-bold leading-snug text-[#1C1917]">
+                {t.sentRequestPrefix} {targetContact.name} — {t.sentRequestSuffix}
               </h2>
-              <p className="font-mono-tabular mt-1 text-xs text-[#78716C]">
+              <p className="font-mono-tabular mt-1.5 text-xs text-[#78716C]">
                 {queue.length} {queue.length === 1 ? t.fileSingular : t.filePlural} •{' '}
                 {formatBytes(totalQueueBytes)}
               </p>
@@ -1036,7 +1041,7 @@ export function SendPanel({
 
                 <button
                   type="button"
-                  onClick={handleCancelRing}
+                  onClick={handleCancelOffer}
                   className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 text-sm font-semibold text-[#DC2626] transition active:bg-[#FEE2E2]"
                 >
                   <X className="h-4 w-4" />

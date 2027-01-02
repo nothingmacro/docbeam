@@ -1,27 +1,35 @@
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
+import { inspectFileBytes, type FileBytesSafetyResult } from './fileSafety';
 
 const NATIVE_BATCH_BYTES = 1024 * 1024; // ~1 MB base64 write batches on Android
+export const QUARANTINE_ROOT_DIR = 'quarantine';
+const OPFS_QUARANTINE_PREFIX = 'quarantine_';
 
 export interface CompletedFile {
   id: string;
   name: string;
+  safeName: string;
   size: number;
   mime: string;
   expectedSha256: string;
   computedSha256: string;
   intact: boolean;
   storage: 'native' | 'opfs' | 'memory';
+  quarantinePath?: string;
   uri?: string;
   opfsName?: string;
   blob?: Blob;
+  safety: FileBytesSafetyResult;
+  saved?: boolean;
+  savedPath?: string;
 }
 
 export interface StreamFileWriter {
   storage: CompletedFile['storage'];
   /**
-   * Append a verified sequential block of raw bytes to storage.
+   * Append a verified sequential block of raw bytes to quarantine storage.
    * Writing only verified 4 MB blocks keeps partial-file resume 100% duplicate-free.
    */
   writeVerifiedBlock(chunks: Uint8Array[]): Promise<void>;
@@ -38,10 +46,39 @@ export interface StreamFileWriter {
 
 export function sanitizeFilename(name: string): string {
   const cleaned = name
+    .replace(/[\u202A-\u202E\u2066-\u2069]/g, '')
     .replace(/[/\\:*?"<>|\x00-\x1f]/g, '_')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned || 'docbeam-file';
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return 'docbeam-file';
+  }
+  return cleaned;
+}
+
+function sanitizeTransferId(transferId?: string): string {
+  const raw = transferId || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  return cleaned || Date.now().toString(36);
+}
+
+function createHeaderCollector() {
+  const buf = new Uint8Array(16);
+  let filled = 0;
+  return {
+    push(chunks: Uint8Array[]) {
+      if (filled >= 16) return;
+      for (const chunk of chunks) {
+        if (filled >= 16 || chunk.byteLength === 0) continue;
+        const copyLen = Math.min(16 - filled, chunk.byteLength);
+        buf.set(chunk.subarray(0, copyLen), filled);
+        filled += copyLen;
+      }
+    },
+    bytes(): Uint8Array {
+      return buf.slice(0, filled);
+    },
+  };
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -66,7 +103,7 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-function makeUniquePath(safeName: string): string {
+function makeDocumentsPath(safeName: string): string {
   const dot = safeName.lastIndexOf('.');
   const stamp = Date.now().toString(36).slice(-4);
   if (dot > 0) {
@@ -105,9 +142,13 @@ function splitIntoBatches(chunks: Uint8Array[], maxBytes: number): Uint8Array[] 
   return batches;
 }
 
-async function createNativeWriter(safeName: string): Promise<StreamFileWriter> {
-  const path = makeUniquePath(safeName);
-  let directory: Directory = Directory.Documents;
+async function createNativeQuarantineWriter(
+  safeName: string,
+  transferId?: string
+): Promise<StreamFileWriter> {
+  const folder = `${QUARANTINE_ROOT_DIR}/${sanitizeTransferId(transferId)}`;
+  const path = `${folder}/${safeName}`;
+  const header = createHeaderCollector();
   let wroteFirstBatch = false;
   let fileUri = '';
   let aborted = false;
@@ -118,32 +159,20 @@ async function createNativeWriter(safeName: string): Promise<StreamFileWriter> {
       bytes && bytes.byteLength > 0 ? await blobToBase64(new Blob([new Uint8Array(bytes)])) : '';
 
     if (!wroteFirstBatch) {
-      try {
-        const res = await Filesystem.writeFile({
-          path,
-          data: base64Data,
-          directory,
-          recursive: true,
-        });
-        fileUri = res.uri;
-        wroteFirstBatch = true;
-      } catch {
-        // Fallback to Directory.Cache if scoped storage blocks Documents
-        directory = Directory.Cache;
-        const res = await Filesystem.writeFile({
-          path,
-          data: base64Data,
-          directory,
-          recursive: true,
-        });
-        fileUri = res.uri;
-        wroteFirstBatch = true;
-      }
+      // Strictly write to private Directory.Cache quarantine — NEVER Directory.Documents
+      const res = await Filesystem.writeFile({
+        path,
+        data: base64Data,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+      fileUri = res.uri;
+      wroteFirstBatch = true;
     } else if (base64Data.length > 0) {
       await Filesystem.appendFile({
         path,
         data: base64Data,
-        directory,
+        directory: Directory.Cache,
       });
     }
   };
@@ -152,6 +181,7 @@ async function createNativeWriter(safeName: string): Promise<StreamFileWriter> {
     storage: 'native',
     async writeVerifiedBlock(chunks: Uint8Array[]) {
       if (aborted) return;
+      header.push(chunks);
       const batches = splitIntoBatches(chunks, NATIVE_BATCH_BYTES);
       for (const batch of batches) {
         if (aborted) return;
@@ -164,24 +194,33 @@ async function createNativeWriter(safeName: string): Promise<StreamFileWriter> {
       }
       if (!fileUri) {
         try {
-          const uriRes = await Filesystem.getUri({ path, directory });
+          const uriRes = await Filesystem.getUri({ path, directory: Directory.Cache });
           fileUri = uriRes.uri;
         } catch {
           // Leave uri empty if unavailable
         }
       }
+      const safety = inspectFileBytes(meta.name, header.bytes());
       return {
         ...meta,
+        safeName,
         intact: meta.expectedSha256.toLowerCase() === meta.computedSha256.toLowerCase(),
         storage: 'native',
+        quarantinePath: path,
         uri: fileUri,
+        safety,
       };
     },
     async abort() {
       aborted = true;
       if (wroteFirstBatch) {
         try {
-          await Filesystem.deleteFile({ path, directory });
+          await Filesystem.deleteFile({ path, directory: Directory.Cache });
+        } catch {
+          // Ignore cleanup errors
+        }
+        try {
+          await Filesystem.rmdir({ path: folder, directory: Directory.Cache, recursive: true });
         } catch {
           // Ignore cleanup errors
         }
@@ -190,7 +229,10 @@ async function createNativeWriter(safeName: string): Promise<StreamFileWriter> {
   };
 }
 
-async function tryCreateOpfsWriter(safeName: string): Promise<StreamFileWriter | null> {
+async function tryCreateOpfsQuarantineWriter(
+  safeName: string,
+  transferId?: string
+): Promise<StreamFileWriter | null> {
   try {
     if (
       typeof navigator === 'undefined' ||
@@ -201,7 +243,7 @@ async function tryCreateOpfsWriter(safeName: string): Promise<StreamFileWriter |
     }
 
     const root = await navigator.storage.getDirectory();
-    const opfsName = `docbeam_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeName}`;
+    const opfsName = `${OPFS_QUARANTINE_PREFIX}${sanitizeTransferId(transferId)}_${safeName}`;
     const fileHandle = await root.getFileHandle(opfsName, { create: true });
     if (typeof fileHandle.createWritable !== 'function') {
       await root.removeEntry(opfsName).catch(() => {});
@@ -209,12 +251,14 @@ async function tryCreateOpfsWriter(safeName: string): Promise<StreamFileWriter |
     }
 
     const writable = await fileHandle.createWritable();
+    const header = createHeaderCollector();
     let closed = false;
 
     return {
       storage: 'opfs',
       async writeVerifiedBlock(chunks: Uint8Array[]) {
         if (closed) return;
+        header.push(chunks);
         for (const chunk of chunks) {
           if (chunk.byteLength > 0) {
             await writable.write(new Uint8Array(chunk));
@@ -226,11 +270,14 @@ async function tryCreateOpfsWriter(safeName: string): Promise<StreamFileWriter |
           closed = true;
           await writable.close();
         }
+        const safety = inspectFileBytes(meta.name, header.bytes());
         return {
           ...meta,
+          safeName,
           intact: meta.expectedSha256.toLowerCase() === meta.computedSha256.toLowerCase(),
           storage: 'opfs',
           opfsName,
+          safety,
         };
       },
       async abort() {
@@ -254,7 +301,8 @@ async function tryCreateOpfsWriter(safeName: string): Promise<StreamFileWriter |
   }
 }
 
-function createMemoryWriter(mime: string): StreamFileWriter {
+function createMemoryQuarantineWriter(safeName: string, mime: string): StreamFileWriter {
+  const header = createHeaderCollector();
   let parts: BlobPart[] = [];
   let aborted = false;
 
@@ -262,6 +310,7 @@ function createMemoryWriter(mime: string): StreamFileWriter {
     storage: 'memory',
     async writeVerifiedBlock(chunks: Uint8Array[]) {
       if (aborted) return;
+      header.push(chunks);
       for (const chunk of chunks) {
         if (chunk.byteLength > 0) {
           const copy = new Uint8Array(chunk.byteLength);
@@ -273,11 +322,14 @@ function createMemoryWriter(mime: string): StreamFileWriter {
     async finish(meta) {
       const blob = new Blob(parts, { type: mime || 'application/octet-stream' });
       parts = [];
+      const safety = inspectFileBytes(meta.name, header.bytes());
       return {
         ...meta,
+        safeName,
         intact: meta.expectedSha256.toLowerCase() === meta.computedSha256.toLowerCase(),
         storage: 'memory',
         blob,
+        safety,
       };
     },
     async abort() {
@@ -287,17 +339,94 @@ function createMemoryWriter(mime: string): StreamFileWriter {
   };
 }
 
-export async function createFileWriter(name: string, mime: string): Promise<StreamFileWriter> {
+export async function createFileWriter(
+  name: string,
+  mime: string,
+  transferId?: string
+): Promise<StreamFileWriter> {
   const safeName = sanitizeFilename(name);
 
   if (Capacitor.isNativePlatform()) {
-    return createNativeWriter(safeName);
+    return createNativeQuarantineWriter(safeName, transferId);
   }
 
-  const opfsWriter = await tryCreateOpfsWriter(safeName);
+  const opfsWriter = await tryCreateOpfsQuarantineWriter(safeName, transferId);
   if (opfsWriter) return opfsWriter;
 
-  return createMemoryWriter(mime);
+  return createMemoryQuarantineWriter(safeName, mime);
+}
+
+/**
+ * Silently wipe any leftover quarantined files on app launch.
+ */
+export async function wipeQuarantineCache(): Promise<void> {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      await Filesystem.rmdir({
+        path: QUARANTINE_ROOT_DIR,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+    } catch {
+      // Ignore if quarantine directory does not exist
+    }
+    return;
+  }
+
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.storage &&
+      typeof navigator.storage.getDirectory === 'function'
+    ) {
+      const root = await navigator.storage.getDirectory();
+      const entries: string[] = [];
+      const iterable = root as unknown as { keys?: () => AsyncIterable<string> };
+      if (typeof iterable.keys === 'function') {
+        for await (const key of iterable.keys()) {
+          if (key.startsWith(OPFS_QUARANTINE_PREFIX) || key.startsWith('docbeam_')) {
+            entries.push(key);
+          }
+        }
+      }
+      for (const name of entries) {
+        await root.removeEntry(name).catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore OPFS errors on startup
+  }
+}
+
+export async function deleteQuarantinedFile(file: CompletedFile): Promise<void> {
+  if (file.storage === 'native' && file.quarantinePath) {
+    try {
+      await Filesystem.deleteFile({
+        path: file.quarantinePath,
+        directory: Directory.Cache,
+      });
+    } catch {
+      // Ignore if already deleted
+    }
+    const lastSlash = file.quarantinePath.lastIndexOf('/');
+    if (lastSlash > QUARANTINE_ROOT_DIR.length) {
+      const parentDir = file.quarantinePath.slice(0, lastSlash);
+      try {
+        await Filesystem.rmdir({
+          path: parentDir,
+          directory: Directory.Cache,
+          recursive: true,
+        });
+      } catch {
+        // Ignore if directory already removed or not empty
+      }
+    }
+    return;
+  }
+
+  if (file.storage === 'opfs' && file.opfsName) {
+    await cleanupOpfsFile(file.opfsName);
+  }
 }
 
 function triggerBrowserDownload(blob: Blob, filename: string): void {
@@ -314,63 +443,122 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
   }, 15_000);
 }
 
-export async function saveOrOpenCompletedFile(
+/**
+ * Explicitly approve and move/copy a quarantined file to device storage.
+ * - Android APK: copies from Directory.Cache/quarantine/... to Directory.Documents/DocBeam/<safeName> + @capacitor/share.
+ * - Web: triggers browser download from OPFS or Blob quarantine, then wipes quarantine.
+ */
+export async function saveQuarantinedFileToDevice(
   file: CompletedFile
-): Promise<'shared' | 'downloaded' | 'cancelled'> {
-  if (file.storage === 'native' && file.uri) {
+): Promise<{ status: 'shared' | 'saved' | 'downloaded' | 'cancelled'; savedPath?: string; uri?: string }> {
+  if (file.storage === 'native' && file.quarantinePath) {
+    const destPath = makeDocumentsPath(file.safeName || sanitizeFilename(file.name));
+    await Filesystem.mkdir({
+      path: 'DocBeam',
+      directory: Directory.Documents,
+      recursive: true,
+    }).catch(() => {});
+
+    let destUri = '';
     try {
-      await Share.share({
-        title: file.name,
-        files: [file.uri],
-        dialogTitle: 'Open or Save File',
+      await Filesystem.copy({
+        from: file.quarantinePath,
+        directory: Directory.Cache,
+        to: destPath,
+        toDirectory: Directory.Documents,
       });
-      return 'shared';
-    } catch (err) {
-      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-      if (msg.includes('cancel')) return 'cancelled';
-      throw err;
+      const uriRes = await Filesystem.getUri({
+        path: destPath,
+        directory: Directory.Documents,
+      });
+      destUri = uriRes.uri;
+    } catch {
+      // Fallback: read base64 from Cache and write to Documents
+      const readRes = await Filesystem.readFile({
+        path: file.quarantinePath,
+        directory: Directory.Cache,
+      });
+      const writeRes = await Filesystem.writeFile({
+        path: destPath,
+        data: readRes.data,
+        directory: Directory.Documents,
+        recursive: true,
+      });
+      destUri = writeRes.uri;
     }
+
+    await deleteQuarantinedFile(file);
+
+    if (destUri) {
+      try {
+        await Share.share({
+          title: file.name,
+          files: [destUri],
+          dialogTitle: 'Open or Save File',
+        });
+        return { status: 'shared', savedPath: destPath, uri: destUri };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        if (msg.includes('cancel')) {
+          return { status: 'saved', savedPath: destPath, uri: destUri };
+        }
+        return { status: 'saved', savedPath: destPath, uri: destUri };
+      }
+    }
+
+    return { status: 'saved', savedPath: destPath };
   }
 
   if (file.storage === 'opfs' && file.opfsName) {
     const root = await navigator.storage.getDirectory();
     const handle = await root.getFileHandle(file.opfsName);
     const diskFile = await handle.getFile();
-    triggerBrowserDownload(diskFile, file.name);
-    return 'downloaded';
+    triggerBrowserDownload(diskFile, file.safeName || file.name);
+    await cleanupOpfsFile(file.opfsName);
+    return { status: 'downloaded' };
   }
 
   if (file.blob) {
-    triggerBrowserDownload(file.blob, file.name);
-    return 'downloaded';
+    triggerBrowserDownload(file.blob, file.safeName || file.name);
+    return { status: 'downloaded' };
   }
 
-  throw new Error('File data is no longer available.');
+  throw new Error('File data is no longer available in quarantine.');
 }
 
-export async function saveAllCompletedFiles(files: CompletedFile[]): Promise<void> {
-  if (Capacitor.isNativePlatform()) {
-    const uris = files.map((f) => f.uri).filter((u): u is string => Boolean(u));
-    if (uris.length > 0) {
-      try {
-        await Share.share({
-          title: `DocBeam (${uris.length} files)`,
-          files: uris,
-          dialogTitle: 'Open or Save Files',
-        });
-      } catch {
-        // User dismissed share sheet
-      }
-    }
-    return;
-  }
+export async function saveOrOpenCompletedFile(
+  file: CompletedFile
+): Promise<'shared' | 'downloaded' | 'cancelled'> {
+  const res = await saveQuarantinedFileToDevice(file);
+  if (res.status === 'saved') return 'shared';
+  return res.status;
+}
 
-  for (let i = 0; i < files.length; i++) {
-    await saveOrOpenCompletedFile(files[i]);
-    if (i < files.length - 1) {
+export async function saveAllCompletedFiles(files: CompletedFile[]): Promise<CompletedFile[]> {
+  const safeFiles = files.filter((f) => !f.saved && f.safety.level !== 'danger');
+  const savedIds = new Set<string>();
+  const savedPaths = new Map<string, { path?: string; uri?: string }>();
+
+  for (let i = 0; i < safeFiles.length; i++) {
+    const file = safeFiles[i];
+    const res = await saveQuarantinedFileToDevice(file);
+    savedIds.add(file.id);
+    savedPaths.set(file.id, { path: res.savedPath, uri: res.uri });
+    if (!Capacitor.isNativePlatform() && i < safeFiles.length - 1) {
       await new Promise((r) => window.setTimeout(r, 250));
     }
   }
+
+  return files.map((f) =>
+    savedIds.has(f.id)
+      ? {
+          ...f,
+          saved: true,
+          savedPath: savedPaths.get(f.id)?.path,
+          uri: savedPaths.get(f.id)?.uri ?? f.uri,
+        }
+      : f
+  );
 }
 
 export async function cleanupOpfsFile(opfsName?: string): Promise<void> {

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowDownToLine,
   ArrowLeft,
   Camera,
@@ -14,10 +13,7 @@ import {
 } from 'lucide-react';
 import type { SavedContact, UserProfile } from '../lib/contacts';
 import {
-  cleanupOpfsFile,
   createFileWriter,
-  saveAllCompletedFiles,
-  saveOrOpenCompletedFile,
   type CompletedFile,
   type StreamFileWriter,
 } from '../lib/fileWriter';
@@ -53,6 +49,7 @@ import {
   type TransferStatus,
 } from '../lib/p2pTransfer';
 import { QrScanner } from './QrScanner';
+import { QuarantineFileCard } from './QuarantineFileCard';
 
 interface ReceivePanelProps {
   t: Strings;
@@ -60,6 +57,9 @@ interface ReceivePanelProps {
   contacts: SavedContact[];
   autoConnectCode?: string;
   onSaveContact: (id: string, name: string) => void;
+  onAddQuarantinedFile: (file: CompletedFile) => void;
+  onSaveQuarantinedFile: (file: CompletedFile) => Promise<void>;
+  onDeleteQuarantinedFile: (file: CompletedFile) => Promise<void>;
   onBack: () => void;
 }
 
@@ -71,6 +71,9 @@ export function ReceivePanel({
   contacts,
   autoConnectCode = '',
   onSaveContact,
+  onAddQuarantinedFile,
+  onSaveQuarantinedFile,
+  onDeleteQuarantinedFile,
   onBack,
 }: ReceivePanelProps) {
   const [codeInput, setCodeInput] = useState<string>(() =>
@@ -513,7 +516,11 @@ export function ReceivePanel({
                   pendingBlockStartChunkRef.current = 0;
                   nextChunkIndexRef.current = 0;
                   fileBytesReceivedRef.current = 0;
-                  writerRef.current = await createFileWriter(raw.name, raw.mime);
+                  writerRef.current = await createFileWriter(
+                    raw.name,
+                    raw.mime,
+                    `${raw.queueId}-${raw.fileIndex}`
+                  );
                 }
 
                 startedAtRef.current = Date.now();
@@ -594,6 +601,7 @@ export function ReceivePanel({
                 nextChunkIndexRef.current = 0;
                 fileBytesReceivedRef.current = 0;
 
+                onAddQuarantinedFile(completed);
                 setCompletedFiles((prev) => [...prev, completed]);
 
                 const finalAck: AckMessage = {
@@ -661,10 +669,10 @@ export function ReceivePanel({
         });
       });
     },
-    [discardActiveWriter, flushPendingBlock, teardownSession]
+    [discardActiveWriter, flushPendingBlock, onAddQuarantinedFile, teardownSession]
   );
 
-  // Auto-connect immediately when launched via ?code=XXXXXX deep link or Accepted ring
+  // Auto-connect immediately when launched via ?code=XXXXXX deep link or Accepted offer
   useEffect(() => {
     if (autoConnectedRef.current) return;
     const digits = normalizeRoomCode(autoConnectCode);
@@ -752,9 +760,6 @@ export function ReceivePanel({
   }, [handleCancelReceiving, onBack, status, t.confirmCancelBack, teardownSession]);
 
   const handleReset = useCallback(() => {
-    for (const file of completedFiles) {
-      void cleanupOpfsFile(file.opfsName);
-    }
     cancelledRef.current = false;
     autoReconnectCodeRef.current = '';
     setSenderPaused(false);
@@ -767,18 +772,50 @@ export function ReceivePanel({
     setCanResume(false);
     setNotice(null);
     setStatus('idle');
-  }, [completedFiles, discardActiveWriter, teardownSession]);
+  }, [discardActiveWriter, teardownSession]);
 
   const handleSaveOne = useCallback(
     async (file: CompletedFile) => {
       try {
-        await saveOrOpenCompletedFile(file);
+        await onSaveQuarantinedFile(file);
+        setCompletedFiles((prev) =>
+          prev.map((item) => (item.id === file.id ? { ...item, saved: true } : item))
+        );
       } catch (err) {
         setNotice(err instanceof Error ? err.message : t.couldNotOpen);
       }
     },
-    [t.couldNotOpen]
+    [onSaveQuarantinedFile, t.couldNotOpen]
   );
+
+  const handleDeleteOne = useCallback(
+    async (file: CompletedFile) => {
+      await onDeleteQuarantinedFile(file);
+      setCompletedFiles((prev) => prev.filter((item) => item.id !== file.id));
+    },
+    [onDeleteQuarantinedFile]
+  );
+
+  const handleSaveAllSafe = useCallback(async () => {
+    try {
+      const safePending = completedFiles.filter((f) => !f.saved && f.safety.level !== 'danger');
+      if (safePending.length === 0) return;
+      const savedIds = new Set<string>();
+      for (let i = 0; i < safePending.length; i++) {
+        const file = safePending[i];
+        await onSaveQuarantinedFile(file);
+        savedIds.add(file.id);
+        if (i < safePending.length - 1) {
+          await new Promise((r) => window.setTimeout(r, 250));
+        }
+      }
+      setCompletedFiles((prev) =>
+        prev.map((item) => (savedIds.has(item.id) ? { ...item, saved: true } : item))
+      );
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : t.couldNotOpen);
+    }
+  }, [completedFiles, onSaveQuarantinedFile, t.couldNotOpen]);
 
   const statusPill: Record<TransferStatus, { label: string; dot: string; style: string }> = {
     idle: { label: t.statusReady, dot: 'bg-[#A8A29E]', style: 'bg-[#EFECE6] text-[#57534E]' },
@@ -1088,84 +1125,62 @@ export function ReceivePanel({
             </>
           )}
 
-          {completedFiles.length > 0 && !isActiveView && (
-            <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-              <div className="mb-3 flex items-center justify-between gap-2">
-                <h2 className="text-xs font-semibold tracking-wider text-[#78716C] uppercase">
-                  {t.receivedHeading} ({completedFiles.length})
-                </h2>
-                {completedFiles.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => void saveAllCompletedFiles(completedFiles)}
-                    className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-[#B45309] px-3 text-xs font-semibold text-white active:bg-[#92400E]"
-                  >
-                    <ArrowDownToLine className="h-3.5 w-3.5" />
-                    {t.saveAll}
-                  </button>
-                )}
-              </div>
-
-              <div className="space-y-2.5">
-                {completedFiles.map((file) => (
-                  <div
-                    key={file.id}
-                    className="rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] p-3"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-semibold text-[#1C1917]">{file.name}</p>
-                        <p className="font-mono-tabular mt-0.5 text-[11px] text-[#78716C]">
-                          {formatBytes(file.size)}
-                        </p>
-                      </div>
-
-                      {file.intact ? (
-                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#F0FDF4] px-2.5 py-0.5 text-[11px] font-semibold text-[#15803D]">
-                          <ShieldCheck className="h-3.5 w-3.5" />
-                          {t.intactBadge}
-                        </span>
-                      ) : (
-                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#FEF2F2] px-2.5 py-0.5 text-[11px] font-semibold text-[#DC2626]">
-                          <AlertTriangle className="h-3.5 w-3.5" />
-                          {t.hashMismatch}
-                        </span>
-                      )}
-                    </div>
-
+          {completedFiles.length > 0 && !isActiveView && (() => {
+            const safeUnsavedCount = completedFiles.filter(
+              (f) => !f.saved && f.safety.level !== 'danger'
+            ).length;
+            return (
+              <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <h2 className="text-xs font-semibold tracking-wider text-[#78716C] uppercase">
+                    {t.receivedHeading} ({completedFiles.length})
+                  </h2>
+                  {safeUnsavedCount > 1 && (
                     <button
                       type="button"
-                      onClick={() => void handleSaveOne(file)}
-                      className="mt-2.5 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-lg border border-[#E5E0D8] bg-white px-3 text-xs font-semibold text-[#1C1917] active:bg-[#F3EFE8]"
+                      onClick={() => void handleSaveAllSafe()}
+                      className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-[#B45309] px-3 text-xs font-semibold text-white active:bg-[#92400E]"
                     >
-                      <ArrowDownToLine className="h-4 w-4 text-[#B45309]" />
-                      {t.openSave}
+                      <ArrowDownToLine className="h-3.5 w-3.5" />
+                      {t.saveAll}
                     </button>
-                  </div>
-                ))}
-              </div>
+                  )}
+                </div>
 
-              {remotePeer && !remoteIsSaved && (
+                <div className="space-y-2.5">
+                  {completedFiles.map((file) => (
+                    <QuarantineFileCard
+                      key={file.id}
+                      file={file}
+                      t={t}
+                      onSave={handleSaveOne}
+                      onDelete={handleDeleteOne}
+                    />
+                  ))}
+                </div>
+
+                {remotePeer && !remoteIsSaved && (
+                  <button
+                    type="button"
+                    onClick={() => onSaveContact(remotePeer.id, remotePeer.name)}
+                    className="mt-3 flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3 text-xs font-semibold text-[#15803D] transition active:bg-[#DCFCE7]"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    Save {remotePeer.name} {t.saveToContactsBtn}
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => onSaveContact(remotePeer.id, remotePeer.name)}
-                  className="mt-3 flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3 text-xs font-semibold text-[#15803D] transition active:bg-[#DCFCE7]"
+                  onClick={handleReset}
+                  className="mt-3 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-4 text-xs font-semibold text-[#57534E] active:bg-[#EFEBE3]"
                 >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  Save {remotePeer.name} {t.saveToContactsBtn}
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {t.receiveMore}
                 </button>
-              )}
-
-              <button
-                type="button"
-                onClick={handleReset}
-                className="mt-3 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-4 text-xs font-semibold text-[#57534E] active:bg-[#EFEBE3]"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                {t.receiveMore}
-              </button>
-            </section>
-          )}
+              </section>
+            );
+          })()}
         </main>
       </div>
     </div>

@@ -1,14 +1,14 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { PhoneIncoming, PhoneOff } from 'lucide-react';
 import { ContactsModal, type ContactsModalTab } from './components/ContactsModal';
-import { HomeScreen } from './components/HomeScreen';
+import { HomeScreen, type QuietInboxOffer } from './components/HomeScreen';
 import { OnboardingScreen } from './components/OnboardingScreen';
 import { ReceivePanel } from './components/ReceivePanel';
 import { SendPanel } from './components/SendPanel';
 import {
   getOrCreateProfile,
   getSavedContacts,
+  normalizeDocBeamId,
   parseAddContactPayload,
   removeSavedContact,
   saveProfile,
@@ -17,11 +17,18 @@ import {
   type SavedContact,
   type UserProfile,
 } from './lib/contacts';
+import { getStrictFileFilter, setStrictFileFilter } from './lib/fileSafety';
+import {
+  deleteQuarantinedFile,
+  saveQuarantinedFileToDevice,
+  wipeQuarantineCache,
+  type CompletedFile,
+} from './lib/fileWriter';
 import {
   listenToInbox,
   type InboxHandle,
   type InboxStatus,
-  type RingMessage,
+  type OfferMessage,
 } from './lib/inboxService';
 import {
   TRANSLATIONS,
@@ -30,7 +37,6 @@ import {
   type LangCode,
 } from './lib/i18n';
 import {
-  formatBytes,
   getPublicWebUrl,
   getTurnUrl,
   normalizeRoomCode,
@@ -87,20 +93,26 @@ export function App() {
   });
 
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [strictFilter, setStrictFilterState] = useState<boolean>(() => getStrictFileFilter());
   const [publicUrl, setPublicUrlState] = useState<string>(() => getPublicWebUrl());
   const [turnUrl, setTurnUrlState] = useState<string>(() => getTurnUrl());
 
   const [inboxStatus, setInboxStatus] = useState<InboxStatus>('connecting');
   const [inboxEpoch, setInboxEpoch] = useState<number>(0);
-  const [incomingRing, setIncomingRing] = useState<{
-    ring: RingMessage;
-    replyDecline: () => void;
-  } | null>(null);
+  const [inboxOffers, setInboxOffers] = useState<QuietInboxOffer[]>([]);
+  const [quarantinedFiles, setQuarantinedFiles] = useState<CompletedFile[]>([]);
   const inboxRef = useRef<InboxHandle | null>(null);
+  const contactsRef = useRef<SavedContact[]>(contacts);
+  contactsRef.current = contacts;
 
   const t = TRANSLATIONS[lang];
 
-  // Silently listen on personal inbox room while on Home screen
+  // Silently wipe leftover quarantine cache entries on fresh app launch
+  useEffect(() => {
+    void wipeQuarantineCache();
+  }, []);
+
+  // Quietly listen on personal inbox room while on Home screen (zero ringing, zero auto-download)
   useEffect(() => {
     if (screen !== 'home') {
       inboxRef.current?.leave();
@@ -113,16 +125,27 @@ export function App() {
       onStatus: (next) => {
         if (!disposed) setInboxStatus(next);
       },
-      onRing: (ring, replyDecline) => {
-        if (!disposed) {
-          setIncomingRing({ ring, replyDecline });
-        }
+      onOffer: (offer, replyDismiss) => {
+        if (disposed) return;
+        const senderId = normalizeDocBeamId(offer.fromId);
+        const match = contactsRef.current.find((c) => normalizeDocBeamId(c.id) === senderId);
+        if (!match) return;
+        const senderName = match.name || offer.fromName;
+        setInboxOffers((prev) => {
+          const exists = prev.some((item) => item.offer.sessionCode === offer.sessionCode);
+          if (exists) {
+            return prev.map((item) =>
+              item.offer.sessionCode === offer.sessionCode
+                ? { offer, senderName, replyDismiss }
+                : item
+            );
+          }
+          return [{ offer, senderName, replyDismiss }, ...prev];
+        });
       },
-      onRingCancel: (sessionCode) => {
+      onOfferCancel: (sessionCode) => {
         if (!disposed) {
-          setIncomingRing((prev) =>
-            prev && prev.ring.sessionCode === sessionCode ? null : prev
-          );
+          setInboxOffers((prev) => prev.filter((item) => item.offer.sessionCode !== sessionCode));
         }
       },
     }).then((handle) => {
@@ -162,6 +185,14 @@ export function App() {
     saveLanguage(next);
   };
 
+  const handleToggleStrictFilter = () => {
+    setStrictFilterState((prev) => {
+      const next = !prev;
+      setStrictFileFilter(next);
+      return next;
+    });
+  };
+
   const handleOnboardingContinue = (chosen: LangCode, name: string) => {
     handleSelectLang(chosen);
     const updated = saveProfile({ id: profile.id, name });
@@ -197,6 +228,10 @@ export function App() {
   const handleRemoveContact = useCallback((id: string) => {
     const next = removeSavedContact(id);
     setContacts(next);
+    const removedNorm = normalizeDocBeamId(id);
+    setInboxOffers((prev) =>
+      prev.filter((item) => normalizeDocBeamId(item.offer.fromId) !== removedNorm)
+    );
   }, []);
 
   const handleGoHome = () => {
@@ -206,22 +241,40 @@ export function App() {
     setScreen('home');
   };
 
-  const handleAcceptRing = () => {
-    if (!incomingRing) return;
-    const code = incomingRing.ring.sessionCode;
-    setIncomingRing(null);
+  const handleAcceptOffer = useCallback((offer: OfferMessage) => {
+    const code = offer.sessionCode;
+    setInboxOffers((prev) => prev.filter((item) => item.offer.sessionCode !== code));
     setSettingsOpen(false);
     setContactsModalOpen(false);
     setTargetContact(null);
     setDeepLinkCode(code);
     setScreen('receive');
-  };
+  }, []);
 
-  const handleDeclineRing = () => {
-    if (!incomingRing) return;
-    incomingRing.replyDecline();
-    setIncomingRing(null);
-  };
+  const handleDismissOffer = useCallback((sessionCode: string) => {
+    setInboxOffers((prev) => {
+      const target = prev.find((item) => item.offer.sessionCode === sessionCode);
+      target?.replyDismiss();
+      return prev.filter((item) => item.offer.sessionCode !== sessionCode);
+    });
+  }, []);
+
+  const handleAddQuarantinedFile = useCallback((file: CompletedFile) => {
+    setQuarantinedFiles((prev) => {
+      if (prev.some((item) => item.id === file.id)) return prev;
+      return [file, ...prev];
+    });
+  }, []);
+
+  const handleSaveQuarantinedFile = useCallback(async (file: CompletedFile) => {
+    await saveQuarantinedFileToDevice(file);
+    setQuarantinedFiles((prev) => prev.filter((item) => item.id !== file.id));
+  }, []);
+
+  const handleDeleteQuarantinedFile = useCallback(async (file: CompletedFile) => {
+    await deleteQuarantinedFile(file);
+    setQuarantinedFiles((prev) => prev.filter((item) => item.id !== file.id));
+  }, []);
 
   if (screen === 'onboarding') {
     return (
@@ -255,6 +308,9 @@ export function App() {
         contacts={contacts}
         autoConnectCode={deepLinkCode}
         onSaveContact={handleSaveContact}
+        onAddQuarantinedFile={handleAddQuarantinedFile}
+        onSaveQuarantinedFile={handleSaveQuarantinedFile}
+        onDeleteQuarantinedFile={handleDeleteQuarantinedFile}
         onBack={handleGoHome}
       />
     );
@@ -268,14 +324,22 @@ export function App() {
         profile={profile}
         contacts={contacts}
         inboxStatus={inboxStatus}
+        inboxOffers={inboxOffers}
+        quarantinedFiles={quarantinedFiles}
+        strictFilter={strictFilter}
         settingsOpen={settingsOpen}
         publicUrl={publicUrl}
         turnUrl={turnUrl}
         onToggleSettings={() => setSettingsOpen((prev) => !prev)}
+        onToggleStrictFilter={handleToggleStrictFilter}
         onSelectLang={handleSelectLang}
         onNameChange={handleNameChange}
         onPublicUrlChange={handlePublicUrlChange}
         onTurnUrlChange={handleTurnUrlChange}
+        onAcceptOffer={handleAcceptOffer}
+        onDismissOffer={handleDismissOffer}
+        onSaveQuarantinedFile={handleSaveQuarantinedFile}
+        onDeleteQuarantinedFile={handleDeleteQuarantinedFile}
         onOpenMyId={() => {
           setSettingsOpen(false);
           setAddPrefill(null);
@@ -322,50 +386,6 @@ export function App() {
             }
           }}
         />
-      )}
-
-      {incomingRing && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/50 p-4"
-          role="alertdialog"
-          aria-modal="true"
-        >
-          <div className="w-full max-w-sm rounded-3xl border border-[#E5E0D8] bg-white p-6 text-center shadow-2xl">
-            <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
-              <PhoneIncoming className="h-7 w-7 animate-pulse" />
-            </div>
-            <h2 className="text-lg font-bold text-[#1C1917]">
-              {incomingRing.ring.fromName}
-            </h2>
-            <p className="mt-1 text-sm text-[#57534E]">
-              {t.wantsToSend}{' '}
-              <span className="font-semibold text-[#1C1917]">
-                {incomingRing.ring.fileCount}{' '}
-                {incomingRing.ring.fileCount === 1 ? t.fileSingular : t.filePlural}
-              </span>{' '}
-              ({formatBytes(incomingRing.ring.totalSize)})
-            </p>
-
-            <div className="mt-5 grid grid-cols-2 gap-3">
-              <button
-                type="button"
-                onClick={handleDeclineRing}
-                className="flex min-h-12 items-center justify-center gap-1.5 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 text-sm font-semibold text-[#DC2626] transition active:bg-[#FEE2E2]"
-              >
-                <PhoneOff className="h-4 w-4" />
-                {t.declineBtn}
-              </button>
-              <button
-                type="button"
-                onClick={handleAcceptRing}
-                className="flex min-h-12 items-center justify-center gap-1.5 rounded-xl bg-[#15803D] px-4 text-sm font-semibold text-white shadow-sm transition active:bg-[#166534]"
-              >
-                <PhoneIncoming className="h-4 w-4" />
-                {t.acceptBtn}
-              </button>
-            </div>
-          </div>
-        </div>
       )}
     </>
   );

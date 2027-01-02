@@ -1,5 +1,5 @@
 import { joinRoom, type Room } from '@trystero-p2p/mqtt';
-import { normalizeDocBeamId } from './contacts';
+import { getSavedContacts, normalizeDocBeamId } from './contacts';
 import {
   APP_ID,
   MQTT_RELAY_URLS,
@@ -11,45 +11,68 @@ export const INBOX_ROOM_PREFIX = 'docbeam-inbox-';
 
 export type InboxStatus = 'connecting' | 'online' | 'offline';
 
-export interface RingMessage {
-  type: 'RING';
+export interface OfferFileMeta {
+  name: string;
+  size: number;
+}
+
+export interface OfferMessage {
+  type: 'OFFER';
   fromId: string;
   fromName: string;
+  files: OfferFileMeta[];
   fileCount: number;
   totalSize: number;
   sessionCode: string;
+  sentAt: number;
 }
 
-export interface DeclineMessage {
-  type: 'DECLINE';
+export interface DismissMessage {
+  type: 'DISMISS';
   sessionCode: string;
 }
 
-export interface RingCancelMessage {
-  type: 'RING_CANCEL';
+export interface OfferCancelMessage {
+  type: 'OFFER_CANCEL';
   sessionCode: string;
 }
 
-export type InboxMessage = RingMessage | DeclineMessage | RingCancelMessage;
+export type InboxMessage = OfferMessage | DismissMessage | OfferCancelMessage;
+
+function isOfferFileMeta(value: unknown): value is OfferFileMeta {
+  if (!value || typeof value !== 'object') return false;
+  const f = value as Partial<OfferFileMeta>;
+  return typeof f.name === 'string' && typeof f.size === 'number' && Number.isFinite(f.size) && f.size >= 0;
+}
 
 function isInboxMessage(value: unknown): value is InboxMessage {
   if (!value || typeof value !== 'object') return false;
   const obj = value as { type?: unknown };
-  if (obj.type === 'RING') {
-    const r = value as Partial<RingMessage>;
+  if (obj.type === 'OFFER') {
+    const r = value as Partial<OfferMessage>;
     return (
       typeof r.fromId === 'string' &&
       typeof r.fromName === 'string' &&
+      Array.isArray(r.files) &&
+      r.files.length > 0 &&
+      r.files.every(isOfferFileMeta) &&
       typeof r.fileCount === 'number' &&
       typeof r.totalSize === 'number' &&
-      typeof r.sessionCode === 'string'
+      typeof r.sessionCode === 'string' &&
+      typeof r.sentAt === 'number'
     );
   }
-  if (obj.type === 'DECLINE' || obj.type === 'RING_CANCEL') {
-    const d = value as Partial<DeclineMessage>;
+  if (obj.type === 'DISMISS' || obj.type === 'OFFER_CANCEL') {
+    const d = value as Partial<DismissMessage>;
     return typeof d.sessionCode === 'string';
   }
   return false;
+}
+
+function isTrustedContactId(senderIdRaw: string): boolean {
+  const senderId = normalizeDocBeamId(senderIdRaw);
+  if (senderId.length !== 8) return false;
+  return getSavedContacts().some((c) => normalizeDocBeamId(c.id) === senderId);
 }
 
 function getInboxRoomId(docBeamId: string): string {
@@ -65,8 +88,8 @@ export async function listenToInbox(
   myIdRaw: string,
   callbacks: {
     onStatus: (status: InboxStatus) => void;
-    onRing: (ring: RingMessage, replyDecline: () => void) => void;
-    onRingCancel?: (sessionCode: string) => void;
+    onOffer: (offer: OfferMessage, replyDismiss: () => void) => void;
+    onOfferCancel?: (sessionCode: string) => void;
   }
 ): Promise<InboxHandle> {
   const myId = normalizeDocBeamId(myIdRaw);
@@ -113,22 +136,26 @@ export async function listenToInbox(
 
   inboxAction.onMessage((raw, ctx) => {
     if (left || !isInboxMessage(raw)) return;
-    if (raw.type === 'RING') {
+    if (raw.type === 'OFFER') {
+      // Strictly ignore any incoming OFFER whose fromId is NOT in docbeam_contacts
+      if (!isTrustedContactId(raw.fromId)) {
+        return;
+      }
       const targetPeerId = ctx.peerId;
       const sessionCode = raw.sessionCode;
-      const replyDecline = () => {
+      const replyDismiss = () => {
         if (left) return;
         void inboxAction
-          .send({ type: 'DECLINE', sessionCode }, { target: targetPeerId })
+          .send({ type: 'DISMISS', sessionCode }, { target: targetPeerId })
           .catch(() => {
-            // Ignore decline send error if sender already hung up
+            // Ignore dismiss send error if sender already left
           });
       };
-      callbacks.onRing(raw, replyDecline);
+      callbacks.onOffer(raw, replyDismiss);
       return;
     }
-    if (raw.type === 'RING_CANCEL') {
-      callbacks.onRingCancel?.(raw.sessionCode);
+    if (raw.type === 'OFFER_CANCEL') {
+      callbacks.onOfferCancel?.(raw.sessionCode);
     }
   });
 
@@ -168,18 +195,18 @@ export async function listenToInbox(
   };
 }
 
-export interface OutgoingRingHandle {
+export interface OutgoingOfferHandle {
   cancel: (sendCancelMessage?: boolean) => void;
 }
 
-export async function ringContact(
+export async function sendOfferToContact(
   targetIdRaw: string,
-  payload: Omit<RingMessage, 'type'>,
+  payload: Omit<OfferMessage, 'type'>,
   callbacks: {
-    onDeclined: () => void;
+    onDismissed: () => void;
     onError?: () => void;
   }
-): Promise<OutgoingRingHandle> {
+): Promise<OutgoingOfferHandle> {
   const targetId = normalizeDocBeamId(targetIdRaw);
   let closed = false;
   let room: Room | null = null;
@@ -216,23 +243,23 @@ export async function ringContact(
   const action = room.makeAction<InboxMessage>('inbox');
   inboxAction = action as unknown as ReturnType<Room['makeAction']>;
 
-  const ringMsg: RingMessage = { type: 'RING', ...payload };
+  const offerMsg: OfferMessage = { type: 'OFFER', ...payload };
 
-  const sendRingToPeer = (peerId: string) => {
+  const sendOfferToPeer = (peerId: string) => {
     if (closed) return;
     knownPeers.add(peerId);
-    void action.send(ringMsg, { target: peerId }).catch(() => {
+    void action.send(offerMsg, { target: peerId }).catch(() => {
       // Ignore send failure if peer left
     });
   };
 
   room.onPeerJoin(({ peerId }) => {
-    sendRingToPeer(peerId);
+    sendOfferToPeer(peerId);
   });
 
   action.onMessage((raw) => {
     if (closed || !isInboxMessage(raw)) return;
-    if (raw.type === 'DECLINE' && raw.sessionCode === payload.sessionCode) {
+    if (raw.type === 'DISMISS' && raw.sessionCode === payload.sessionCode) {
       closed = true;
       try {
         void room?.leave();
@@ -240,7 +267,7 @@ export async function ringContact(
         // Ignore teardown errors
       }
       room = null;
-      callbacks.onDeclined();
+      callbacks.onDismissed();
     }
   });
 
@@ -256,8 +283,8 @@ export async function ringContact(
       if (closed) return;
       closed = true;
       if (sendCancelMessage && inboxAction && knownPeers.size > 0) {
-        const cancelMsg: RingCancelMessage = {
-          type: 'RING_CANCEL',
+        const cancelMsg: OfferCancelMessage = {
+          type: 'OFFER_CANCEL',
           sessionCode: payload.sessionCode,
         };
         for (const peerId of knownPeers) {

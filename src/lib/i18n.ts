@@ -164,6 +164,28 @@ export interface Strings {
   saveToContactsBtn: string;
   savedToContactsBadge: string;
   cancelBtn: string;
+  // Two-Gate Quiet Inbox & Quarantine
+  strictFileFilter: string;
+  strictFileFilterHint: string;
+  quietInboxTitle: string;
+  quietInboxEmpty: string;
+  receiveBtn: string;
+  dismissBtn: string;
+  blockedUnsafeType: string;
+  safetySafe: string;
+  safetyCaution: string;
+  safetyBlocked: string;
+  safetyDanger: string;
+  sentRequestPrefix: string;
+  sentRequestSuffix: string;
+  dismissedSuffix: string;
+  inQuarantineNote: string;
+  saveToDevice: string;
+  deleteBtn: string;
+  deleteNowBtn: string;
+  saveAnywayUnsafe: string;
+  confirmUnsafeSave: string;
+  savedToDevice: string;
 }
 
 const en: Strings = {
@@ -305,6 +327,27 @@ const en: Strings = {
   saveToContactsBtn: 'to Contacts',
   savedToContactsBadge: 'Saved to Contacts',
   cancelBtn: 'Cancel',
+  strictFileFilter: 'Strict File Filter',
+  strictFileFilterHint: 'Blocks dangerous executables, scripts, and spoofed double extensions before download.',
+  quietInboxTitle: 'Quiet Inbox',
+  quietInboxEmpty: 'No pending requests. Zero bytes download without permission.',
+  receiveBtn: 'Receive',
+  dismissBtn: 'Dismiss',
+  blockedUnsafeType: 'Blocked unsafe file type',
+  safetySafe: 'Safe',
+  safetyCaution: 'Caution',
+  safetyBlocked: 'Blocked',
+  safetyDanger: 'Danger',
+  sentRequestPrefix: 'Sent request to',
+  sentRequestSuffix: 'waiting for them to tap Receive...',
+  dismissedSuffix: 'dismissed the request.',
+  inQuarantineNote: 'In Quarantine — not saved to device yet',
+  saveToDevice: 'Save to Device',
+  deleteBtn: 'Delete',
+  deleteNowBtn: 'Delete Now',
+  saveAnywayUnsafe: 'Save anyway (unsafe)',
+  confirmUnsafeSave: 'Save unsafe file',
+  savedToDevice: 'Saved to device',
 };
 
 const hi: Strings = {
@@ -446,6 +489,27 @@ const hi: Strings = {
   saveToContactsBtn: 'संपर्कों में सहेजें',
   savedToContactsBadge: 'संपर्कों में सहेजा गया',
   cancelBtn: 'रद्द करें',
+  strictFileFilter: 'कठोर फ़ाइल फ़िल्टर',
+  strictFileFilterHint: 'डाउनलोड से पहले खतरनाक ऐप, स्क्रिप्ट और नकली डबल एक्सटेंशन रोकता है।',
+  quietInboxTitle: 'शांत इनबॉक्स',
+  quietInboxEmpty: 'कोई अनुरोध नहीं। अनुमति के बिना शून्य बाइट डाउनलोड होते हैं।',
+  receiveBtn: 'प्राप्त करें',
+  dismissBtn: 'हटाएं',
+  blockedUnsafeType: 'असुरक्षित फ़ाइल प्रकार रोका गया',
+  safetySafe: 'सुरक्षित',
+  safetyCaution: 'सावधानी',
+  safetyBlocked: 'रोका गया',
+  safetyDanger: 'खतरा',
+  sentRequestPrefix: 'अनुरोध भेजा:',
+  sentRequestSuffix: 'प्राप्त करें दबाने की प्रतीक्षा...',
+  dismissedSuffix: 'ने अनुरोध हटा दिया।',
+  inQuarantineNote: 'क्वारंटाइन में — अभी डिवाइस पर सहेजा नहीं गया',
+  saveToDevice: 'डिवाइस में सहेजें',
+  deleteBtn: 'हटाएं',
+  deleteNowBtn: 'अभी हटाएं',
+  saveAnywayUnsafe: 'फिर भी सहेजें (असुरक्षित)',
+  confirmUnsafeSave: 'असुरक्षित फ़ाइल सहेजें',
+  savedToDevice: 'डिवाइस में सहेजा गया',
 };
 
 const mr: Strings = {
@@ -587,6 +651,27 @@ const mr: Strings = {
   saveToContactsBtn: 'संपर्कांत जतन करा',
   savedToContactsBadge: 'संपर्कांत जतन झाले',
   cancelBtn: 'रद्द करा',
+  strictFileFilter: 'कडक फाइल फिल्टर',
+  strictFileFilterHint: 'डाउनलोडपूर्वी धोकादायक अ‍ॅप, स्क्रिप्ट आणि बनावट डबल एक्स्टेंशन रोखते.',
+  quietInboxTitle: 'शांत इनबॉक्स',
+  quietInboxEmpty: 'प्रलंबित विनंत्या नाहीत. परवानगीशिवाय शून्य बाइट डाउनलोड होतात.',
+  receiveBtn: 'मिळवा',
+  dismissBtn: 'काढून टाका',
+  blockedUnsafeType: 'असुरक्षित फाइल प्रकार रोखला',
+  safetySafe: 'सुरक्षित',
+  safetyCaution: 'सावधगिरी',
+  safetyBlocked: 'रोखले',
+  safetyDanger: 'धोका',
+  sentRequestPrefix: 'विनंती पाठवली:',
+  sentRequestSuffix: 'मिळवा दाबण्याची प्रतीक्षा...',
+  dismissedSuffix: 'यांनी विनंती काढून टाकली.',
+  inQuarantineNote: 'क्वारंटाइनमध्ये — अजून डिव्हाइसवर जतन केलेले नाही',
+  saveToDevice: 'डिव्हाइसवर जतन करा',
+  deleteBtn: 'हटवा',
+  deleteNowBtn: 'आत्ता हटवा',
+  saveAnywayUnsafe: 'तरीही जतन करा (असुरक्षित)',
+  confirmUnsafeSave: 'असुरक्षित फाइल जतन करा',
+  savedToDevice: 'डिव्हाइसवर जतन झाले',
 };
 
 const bn: Strings = {
@@ -728,6 +813,27 @@ const bn: Strings = {
   saveToContactsBtn: 'যোগাযোগে সংরক্ষণ',
   savedToContactsBadge: 'যোগাযোগে সংরক্ষিত',
   cancelBtn: 'বাতিল',
+  strictFileFilter: 'কঠোর ফাইল ফিল্টার',
+  strictFileFilterHint: 'ডাউনলোডের আগে বিপজ্জনক অ্যাপ, স্ক্রিপ্ট ও ভুয়া ডাবল এক্সটেনশন আটকায়।',
+  quietInboxTitle: 'শান্ত ইনবক্স',
+  quietInboxEmpty: 'কোনো অনুরোধ নেই। অনুমতি ছাড়া শূন্য বাইট ডাউনলোড হয়।',
+  receiveBtn: 'গ্রহণ করুন',
+  dismissBtn: 'বাতিল করুন',
+  blockedUnsafeType: 'অনিরাপদ ফাইল ধরন আটকানো হয়েছে',
+  safetySafe: 'নিরাপদ',
+  safetyCaution: 'সতর্কতা',
+  safetyBlocked: 'আটকানো',
+  safetyDanger: 'বিপদ',
+  sentRequestPrefix: 'অনুরোধ পাঠানো হয়েছে:',
+  sentRequestSuffix: 'গ্রহণ করুন চাপার অপেক্ষায়...',
+  dismissedSuffix: 'অনুরোধটি বাতিল করেছেন।',
+  inQuarantineNote: 'কোয়ারেন্টাইনে — এখনো ডিভাইসে সংরক্ষিত নয়',
+  saveToDevice: 'ডিভাইসে সংরক্ষণ',
+  deleteBtn: 'মুছুন',
+  deleteNowBtn: 'এখনই মুছুন',
+  saveAnywayUnsafe: 'তবুও সংরক্ষণ (অনিরাপদ)',
+  confirmUnsafeSave: 'অনিরাপদ ফাইল সংরক্ষণ',
+  savedToDevice: 'ডিভাইসে সংরক্ষিত',
 };
 
 const ta: Strings = {
@@ -869,6 +975,27 @@ const ta: Strings = {
   saveToContactsBtn: 'தொடர்புகளில் சேமி',
   savedToContactsBadge: 'தொடர்புகளில் சேமிக்கப்பட்டது',
   cancelBtn: 'ரத்து செய்',
+  strictFileFilter: 'கடுமையான கோப்பு வடிகட்டி',
+  strictFileFilterHint: 'பதிவிறக்கும் முன் ஆபத்தான ஆப், ஸ்கிரிப்ட் மற்றும் போலி இரட்டை நீட்டிப்புகளைத் தடுக்கிறது.',
+  quietInboxTitle: 'அமைதியான இன்பாக்ஸ்',
+  quietInboxEmpty: 'காத்திருக்கும் கோரிக்கைகள் இல்லை. அனுமதியின்றி எதுவும் பதிவிறக்கப்படாது.',
+  receiveBtn: 'பெறு',
+  dismissBtn: 'நிராகரி',
+  blockedUnsafeType: 'பாதுகாப்பற்ற கோப்பு வகை தடுக்கப்பட்டது',
+  safetySafe: 'பாதுகாப்பானது',
+  safetyCaution: 'எச்சரிக்கை',
+  safetyBlocked: 'தடுக்கப்பட்டது',
+  safetyDanger: 'ஆபத்து',
+  sentRequestPrefix: 'கோரிக்கை அனுப்பப்பட்டது:',
+  sentRequestSuffix: 'பெறு எனத் தட்டும் வரை காத்திருக்கிறது...',
+  dismissedSuffix: 'கோரிக்கையை நிராகரித்தார்.',
+  inQuarantineNote: 'தனிமைப்படுத்தலில் — இன்னும் சேமிக்கப்படவில்லை',
+  saveToDevice: 'சாதனத்தில் சேமி',
+  deleteBtn: 'நீக்கு',
+  deleteNowBtn: 'இப்போதே நீக்கு',
+  saveAnywayUnsafe: 'எப்படியும் சேமி (பாதுகாப்பற்றது)',
+  confirmUnsafeSave: 'பாதுகாப்பற்றதை சேமி',
+  savedToDevice: 'சாதனத்தில் சேமிக்கப்பட்டது',
 };
 
 const te: Strings = {
@@ -1010,6 +1137,27 @@ const te: Strings = {
   saveToContactsBtn: 'కాంటాక్ట్‌లలో సేవ్',
   savedToContactsBadge: 'కాంటాక్ట్‌లలో సేవ్ అయింది',
   cancelBtn: 'రద్దు',
+  strictFileFilter: 'కఠినమైన ఫైల్ ఫిల్టర్',
+  strictFileFilterHint: 'డౌన్‌లోడ్ ముందు ప్రమాదకర యాప్, స్క్రిప్ట్, నకిలీ డబుల్ ఎక్స్‌టెన్షన్‌లను ఆపుతుంది.',
+  quietInboxTitle: 'నిశ్శబ్ద ఇన్‌బాక్స్',
+  quietInboxEmpty: 'అభ్యర్థనలు లేవు. అనుమతి లేకుండా ఏమీ డౌన్‌లోడ్ కాదు.',
+  receiveBtn: 'స్వీకరించు',
+  dismissBtn: 'తీసివేయి',
+  blockedUnsafeType: 'అసురక్షిత ఫైల్ రకం నిరోధించబడింది',
+  safetySafe: 'సురక్షితం',
+  safetyCaution: 'జాగ్రత్త',
+  safetyBlocked: 'నిరోధించబడింది',
+  safetyDanger: 'ప్రమాదం',
+  sentRequestPrefix: 'అభ్యర్థన పంపబడింది:',
+  sentRequestSuffix: 'స్వీకరించు నొక్కే వరకు వేచి ఉంది...',
+  dismissedSuffix: 'అభ్యర్థనను తీసివేశారు.',
+  inQuarantineNote: 'క్వారంటైన్‌లో — ఇంకా పరికరంలో సేవ్ కాలేదు',
+  saveToDevice: 'పరికరంలో సేవ్ చేయండి',
+  deleteBtn: 'తొలగించు',
+  deleteNowBtn: 'ఇప్పుడే తొలగించు',
+  saveAnywayUnsafe: 'అయినా సేవ్ చేయండి (అసురక్షితం)',
+  confirmUnsafeSave: 'అసురక్షిత ఫైల్ సేవ్',
+  savedToDevice: 'పరికరంలో సేవ్ అయింది',
 };
 
 export const TRANSLATIONS: Record<LangCode, Strings> = { en, hi, mr, bn, ta, te };
