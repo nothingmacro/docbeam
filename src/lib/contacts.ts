@@ -4,37 +4,49 @@ export const PROFILE_STORAGE_KEY = 'docbeam_profile';
 export const CONTACTS_STORAGE_KEY = 'docbeam_contacts';
 export const DEFAULT_USER_NAME = 'DocBeam User';
 
+const HANDLE_REGEX = /^[a-z0-9_]{3,20}$/;
+
 export interface UserProfile {
-  id: string;
-  name: string;
+  uid: string;
+  userId: string;
+  displayName: string;
+  publicKeyJwk: JsonWebKey | null;
 }
 
 export interface SavedContact {
-  id: string;
-  name: string;
+  uid: string;
+  userId: string;
+  displayName: string;
+  publicKeyJwk: JsonWebKey | null;
   addedAt: number;
 }
 
-export function generateDocBeamId(): string {
-  const bytes = new Uint32Array(1);
-  crypto.getRandomValues(bytes);
-  const num = 10_000_000 + (bytes[0] % 90_000_000);
-  return num.toString();
+export function tryNormalizeHandle(raw: string): string | null {
+  const cleaned = raw.trim().replace(/^@+/, '').toLowerCase();
+  return HANDLE_REGEX.test(cleaned) ? cleaned : null;
 }
 
-export function normalizeDocBeamId(input: string): string {
-  return input.replace(/\D/g, '').slice(0, 8);
+export function sanitizeHandleInput(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '')
+    .slice(0, 20);
 }
 
-export function formatDocBeamId(raw: string): string {
-  const digits = normalizeDocBeamId(raw);
-  if (digits.length <= 4) return digits;
-  return `${digits.slice(0, 4)} ${digits.slice(4)}`;
+export function formatHandle(raw: string): string {
+  const cleaned = raw.trim().replace(/^@+/, '').toLowerCase();
+  return cleaned ? `@${cleaned}` : '';
 }
 
-export function sanitizeDisplayName(raw: string): string {
+export function sanitizeDisplayName(raw: string, fallback = DEFAULT_USER_NAME): string {
   const cleaned = raw.trim().replace(/\s+/g, ' ').slice(0, 32);
-  return cleaned || DEFAULT_USER_NAME;
+  return cleaned || fallback;
+}
+
+function isValidJwk(value: unknown): value is JsonWebKey {
+  return typeof value === 'object' && value !== null && 'kty' in value;
 }
 
 export function getSavedProfile(): UserProfile | null {
@@ -42,19 +54,28 @@ export function getSavedProfile(): UserProfile | null {
     const raw = window.localStorage.getItem(PROFILE_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<UserProfile>;
-    const id = typeof parsed.id === 'string' ? normalizeDocBeamId(parsed.id) : '';
-    if (id.length !== 8) return null;
-    const name = typeof parsed.name === 'string' ? sanitizeDisplayName(parsed.name) : DEFAULT_USER_NAME;
-    return { id, name };
+    const userId = typeof parsed.userId === 'string' ? tryNormalizeHandle(parsed.userId) : null;
+    if (!userId) return null;
+    const uid =
+      typeof parsed.uid === 'string' && parsed.uid.trim() ? parsed.uid.trim() : `local_${userId}`;
+    const displayName =
+      typeof parsed.displayName === 'string'
+        ? sanitizeDisplayName(parsed.displayName, userId)
+        : userId;
+    const publicKeyJwk = isValidJwk(parsed.publicKeyJwk) ? parsed.publicKeyJwk : null;
+    return { uid, userId, displayName, publicKeyJwk };
   } catch {
     return null;
   }
 }
 
 export function saveProfile(profile: UserProfile): UserProfile {
+  const userId = tryNormalizeHandle(profile.userId) ?? sanitizeHandleInput(profile.userId);
   const clean: UserProfile = {
-    id: normalizeDocBeamId(profile.id).length === 8 ? normalizeDocBeamId(profile.id) : generateDocBeamId(),
-    name: sanitizeDisplayName(profile.name),
+    uid: profile.uid.trim() || `local_${userId}`,
+    userId,
+    displayName: sanitizeDisplayName(profile.displayName, userId || DEFAULT_USER_NAME),
+    publicKeyJwk: isValidJwk(profile.publicKeyJwk) ? profile.publicKeyJwk : null,
   };
   try {
     window.localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(clean));
@@ -64,15 +85,10 @@ export function saveProfile(profile: UserProfile): UserProfile {
   return clean;
 }
 
-export function getOrCreateProfile(): UserProfile {
-  const existing = getSavedProfile();
-  if (existing) return existing;
-  return saveProfile({ id: generateDocBeamId(), name: DEFAULT_USER_NAME });
-}
-
-export function updateProfileName(name: string): UserProfile {
-  const current = getOrCreateProfile();
-  return saveProfile({ ...current, name });
+export function updateProfileDisplayName(displayName: string): UserProfile | null {
+  const current = getSavedProfile();
+  if (!current) return null;
+  return saveProfile({ ...current, displayName });
 }
 
 export function getSavedContacts(): SavedContact[] {
@@ -85,14 +101,18 @@ export function getSavedContacts(): SavedContact[] {
     for (const item of parsed) {
       if (!item || typeof item !== 'object') continue;
       const obj = item as Partial<SavedContact>;
-      const id = typeof obj.id === 'string' ? normalizeDocBeamId(obj.id) : '';
-      if (id.length !== 8) continue;
-      const name = typeof obj.name === 'string' && obj.name.trim()
-        ? obj.name.trim().slice(0, 32)
-        : formatDocBeamId(id);
+      const userId = typeof obj.userId === 'string' ? tryNormalizeHandle(obj.userId) : null;
+      if (!userId) continue;
+      const uid =
+        typeof obj.uid === 'string' && obj.uid.trim() ? obj.uid.trim() : `local_${userId}`;
+      const displayName =
+        typeof obj.displayName === 'string' && obj.displayName.trim()
+          ? obj.displayName.trim().slice(0, 32)
+          : userId;
+      const publicKeyJwk = isValidJwk(obj.publicKeyJwk) ? obj.publicKeyJwk : null;
       const addedAt = typeof obj.addedAt === 'number' ? obj.addedAt : Date.now();
-      if (!out.some((c) => c.id === id)) {
-        out.push({ id, name, addedAt });
+      if (!out.some((c) => c.userId === userId)) {
+        out.push({ uid, userId, displayName, publicKeyJwk, addedAt });
       }
     }
     return out;
@@ -109,36 +129,50 @@ function writeContacts(contacts: SavedContact[]): void {
   }
 }
 
-export function upsertContact(idRaw: string, nameRaw: string): SavedContact[] {
-  const id = normalizeDocBeamId(idRaw);
-  if (id.length !== 8) return getSavedContacts();
-  const name = nameRaw.trim().replace(/\s+/g, ' ').slice(0, 32) || formatDocBeamId(id);
+export function upsertContact(input: {
+  uid: string;
+  userId: string;
+  displayName: string;
+  publicKeyJwk?: JsonWebKey | null;
+}): SavedContact[] {
+  const userId = tryNormalizeHandle(input.userId);
+  if (!userId) return getSavedContacts();
+  const displayName =
+    input.displayName.trim().replace(/\s+/g, ' ').slice(0, 32) || userId;
+  const uid = input.uid.trim() || `local_${userId}`;
+  const publicKeyJwk = isValidJwk(input.publicKeyJwk) ? input.publicKeyJwk : null;
+
   const current = getSavedContacts();
-  const idx = current.findIndex((c) => c.id === id);
+  const idx = current.findIndex((c) => c.userId === userId);
   let next: SavedContact[];
   if (idx >= 0) {
     next = [...current];
-    next[idx] = { ...next[idx], name };
+    next[idx] = {
+      ...next[idx],
+      uid: uid || next[idx].uid,
+      displayName,
+      publicKeyJwk: publicKeyJwk ?? next[idx].publicKeyJwk,
+    };
   } else {
-    next = [{ id, name, addedAt: Date.now() }, ...current];
+    next = [{ uid, userId, displayName, publicKeyJwk, addedAt: Date.now() }, ...current];
   }
   writeContacts(next);
   return next;
 }
 
-export function removeSavedContact(idRaw: string): SavedContact[] {
-  const id = normalizeDocBeamId(idRaw);
-  const next = getSavedContacts().filter((c) => c.id !== id);
+export function removeSavedContact(userIdRaw: string): SavedContact[] {
+  const userId = tryNormalizeHandle(userIdRaw) ?? sanitizeHandleInput(userIdRaw);
+  const next = getSavedContacts().filter((c) => c.userId !== userId);
   writeContacts(next);
   return next;
 }
 
 export function buildAddContactUrl(profile: UserProfile, baseUrl?: string): string {
   const base = (baseUrl ? sanitizeBaseUrl(baseUrl) : getPublicWebUrl()).replace(/\/+$/, '');
-  return `${base}/?add=${encodeURIComponent(profile.id)}&name=${encodeURIComponent(profile.name)}`;
+  return `${base}/?add=${encodeURIComponent(profile.userId)}`;
 }
 
-export function parseAddContactPayload(raw: string): { id: string; name: string } | null {
+export function parseAddContactPayload(raw: string): { userId: string; name: string } | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
@@ -149,37 +183,37 @@ export function parseAddContactPayload(raw: string): { id: string; name: string 
       );
       const addParam = parsed.searchParams.get('add');
       if (addParam) {
-        const id = normalizeDocBeamId(addParam);
-        if (id.length === 8) {
+        const userId = tryNormalizeHandle(addParam);
+        if (userId) {
           const name = (parsed.searchParams.get('name') ?? '').trim().slice(0, 32);
-          return { id, name };
+          return { userId, name };
         }
       }
     } catch {
       const addMatch = trimmed.match(/[?&]add=([^&]+)/i);
       const nameMatch = trimmed.match(/[?&]name=([^&]+)/i);
       if (addMatch?.[1]) {
-        const id = normalizeDocBeamId(decodeURIComponent(addMatch[1]));
-        if (id.length === 8) {
+        const userId = tryNormalizeHandle(decodeURIComponent(addMatch[1]));
+        if (userId) {
           const name = nameMatch?.[1]
             ? decodeURIComponent(nameMatch[1].replace(/\+/g, ' ')).trim().slice(0, 32)
             : '';
-          return { id, name };
+          return { userId, name };
         }
       }
     }
   }
 
-  const digits = normalizeDocBeamId(trimmed);
-  if (digits.length === 8) {
-    return { id: digits, name: '' };
+  const handle = tryNormalizeHandle(trimmed);
+  if (handle) {
+    return { userId: handle, name: '' };
   }
 
   return null;
 }
 
 export function getInitials(name: string): string {
-  const cleaned = name.trim();
+  const cleaned = name.trim().replace(/^@+/, '');
   if (!cleaned) return '?';
   const parts = cleaned.split(/\s+/).filter(Boolean);
   if (parts.length >= 2) {

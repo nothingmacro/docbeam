@@ -4,6 +4,7 @@ import {
   Camera,
   Check,
   Copy,
+  Loader2,
   QrCode,
   Share2,
   UserPlus,
@@ -11,25 +12,36 @@ import {
 } from 'lucide-react';
 import {
   buildAddContactUrl,
-  formatDocBeamId,
-  normalizeDocBeamId,
+  formatHandle,
   parseAddContactPayload,
+  sanitizeHandleInput,
+  tryNormalizeHandle,
   type UserProfile,
 } from '../lib/contacts';
 import { shareTextOrUrl } from '../lib/fileWriter';
 import type { Strings } from '../lib/i18n';
+import { isRegistryConfigured, lookupUser } from '../lib/identity';
 import { isNativeApp } from '../lib/p2pConfig';
 import { QrScanner } from './QrScanner';
 
 export type ContactsModalTab = 'add' | 'myid';
+
+export interface SaveContactInput {
+  uid: string;
+  userId: string;
+  displayName: string;
+  publicKeyJwk: JsonWebKey | null;
+}
 
 interface ContactsModalProps {
   t: Strings;
   profile: UserProfile;
   publicUrl: string;
   initialTab: ContactsModalTab;
-  prefill?: { id: string; name: string } | null;
-  onSaveContact: (id: string, name: string) => void;
+  prefill?: { userId: string; name: string } | null;
+  scannerOpen: boolean;
+  onScannerOpenChange: (open: boolean) => void;
+  onSaveContact: (contact: SaveContactInput) => void;
   onClose: () => void;
 }
 
@@ -39,27 +51,29 @@ export function ContactsModal({
   publicUrl,
   initialTab,
   prefill,
+  scannerOpen,
+  onScannerOpenChange,
   onSaveContact,
   onClose,
 }: ContactsModalProps) {
   const native = isNativeApp();
   const [tab, setTab] = useState<ContactsModalTab>(prefill ? 'add' : initialTab);
-  const [idInput, setIdInput] = useState<string>(() =>
-    prefill ? formatDocBeamId(prefill.id) : ''
+  const [handleInput, setHandleInput] = useState<string>(() =>
+    prefill ? sanitizeHandleInput(prefill.userId) : ''
   );
   const [nameInput, setNameInput] = useState<string>(() => prefill?.name ?? '');
-  const [scannerOpen, setScannerOpen] = useState<boolean>(false);
+  const [lookingUp, setLookingUp] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedTarget, setCopiedTarget] = useState<'id' | 'link' | null>(null);
 
-  const formattedMyId = formatDocBeamId(profile.id);
+  const formattedMyId = formatHandle(profile.userId);
   const myAddUrl = buildAddContactUrl(profile, native ? publicUrl : undefined);
 
   useEffect(() => {
     if (prefill) {
       setTab('add');
-      setIdInput(formatDocBeamId(prefill.id));
+      setHandleInput(sanitizeHandleInput(prefill.userId));
       setNameInput(prefill.name);
       setErrorMsg(null);
     }
@@ -104,7 +118,7 @@ export function ContactsModal({
   const handleShareMyId = async () => {
     const shared = await shareTextOrUrl(
       'DocBeam',
-      `${profile.name} — ${formattedMyId}`,
+      `${profile.displayName} — ${formattedMyId}`,
       myAddUrl
     );
     if (!shared) {
@@ -113,35 +127,69 @@ export function ContactsModal({
   };
 
   const handleQrDetected = (raw: string) => {
-    setScannerOpen(false);
+    onScannerOpenChange(false);
     const parsed = parseAddContactPayload(raw);
     if (!parsed) {
-      setErrorMsg(t.invalidDocBeamId);
+      setErrorMsg(t.handleInvalid);
       return;
     }
-    if (parsed.id === profile.id) {
+    if (parsed.userId === profile.userId) {
       setErrorMsg(t.cannotAddSelf);
       return;
     }
-    setIdInput(formatDocBeamId(parsed.id));
+    setHandleInput(parsed.userId);
     if (parsed.name) {
       setNameInput(parsed.name);
     }
     setErrorMsg(null);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const digits = normalizeDocBeamId(idInput);
-    if (digits.length !== 8) {
-      setErrorMsg(t.invalidDocBeamId);
+    if (lookingUp) return;
+
+    const normalized = tryNormalizeHandle(handleInput);
+    if (!normalized) {
+      setErrorMsg(t.handleInvalid);
       return;
     }
-    if (digits === profile.id) {
+    if (normalized === profile.userId) {
       setErrorMsg(t.cannotAddSelf);
       return;
     }
-    onSaveContact(digits, nameInput.trim() || formatDocBeamId(digits));
+
+    setErrorMsg(null);
+    if (isRegistryConfigured()) {
+      setLookingUp(true);
+      try {
+        const user = await lookupUser(normalized);
+        if (!user) {
+          setErrorMsg(t.userNotFound);
+          setLookingUp(false);
+          return;
+        }
+        onSaveContact({
+          uid: user.uid,
+          userId: user.userId,
+          displayName: nameInput.trim() || user.displayName || user.userId,
+          publicKeyJwk: user.publicKeyJwk,
+        });
+        onClose();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : t.userNotFound);
+      } finally {
+        setLookingUp(false);
+      }
+      return;
+    }
+
+    // Local fallback when Firebase registry is unconfigured
+    onSaveContact({
+      uid: `local_${normalized}`,
+      userId: normalized,
+      displayName: nameInput.trim() || normalized,
+      publicKeyJwk: null,
+    });
     onClose();
   };
 
@@ -163,7 +211,7 @@ export function ContactsModal({
               type="button"
               onClick={() => {
                 setTab('add');
-                setScannerOpen(false);
+                onScannerOpenChange(false);
                 setErrorMsg(null);
               }}
               className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition ${
@@ -179,7 +227,7 @@ export function ContactsModal({
               type="button"
               onClick={() => {
                 setTab('myid');
-                setScannerOpen(false);
+                onScannerOpenChange(false);
                 setErrorMsg(null);
               }}
               className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition ${
@@ -210,14 +258,14 @@ export function ContactsModal({
                 t={t}
                 mode="raw"
                 onDetected={handleQrDetected}
-                onClose={() => setScannerOpen(false)}
+                onClose={() => onScannerOpenChange(false)}
               />
             ) : (
               <button
                 type="button"
                 onClick={() => {
                   setErrorMsg(null);
-                  setScannerOpen(true);
+                  onScannerOpenChange(true);
                 }}
                 className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-4 text-sm font-semibold text-[#1C1917] transition active:bg-[#EFEBE3]"
               >
@@ -232,27 +280,34 @@ export function ContactsModal({
               <span className="h-px flex-1 bg-[#E5E0D8]" />
             </div>
 
-            <form onSubmit={handleSubmit} className="space-y-3">
+            <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
               <div>
                 <label
                   htmlFor="contact-id-input"
                   className="mb-1 block text-xs font-semibold text-[#57534E]"
                 >
-                  {t.contactIdLabel}
+                  {t.userIdLabel}
                 </label>
-                <input
-                  id="contact-id-input"
-                  type="text"
-                  inputMode="numeric"
-                  pattern="[0-9 ]*"
-                  value={idInput}
-                  onChange={(e) => {
-                    setIdInput(formatDocBeamId(e.target.value));
-                    setErrorMsg(null);
-                  }}
-                  placeholder="4829 1703"
-                  className="font-mono-tabular min-h-12 w-full rounded-xl border border-[#D6D0C5] bg-[#FAF9F6] px-3.5 text-center text-xl font-bold tracking-[0.12em] text-[#1C1917] placeholder-[#A8A29E] outline-none focus:border-[#B45309] focus:bg-white"
-                />
+                <div className="relative flex items-center">
+                  <span className="pointer-events-none absolute left-3.5 text-lg font-bold text-[#B45309]">
+                    @
+                  </span>
+                  <input
+                    id="contact-id-input"
+                    type="text"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    maxLength={20}
+                    value={handleInput}
+                    onChange={(e) => {
+                      setHandleInput(sanitizeHandleInput(e.target.value));
+                      setErrorMsg(null);
+                    }}
+                    placeholder="office_pc"
+                    className="font-mono-tabular min-h-12 w-full rounded-xl border border-[#D6D0C5] bg-[#FAF9F6] pr-3.5 pl-9 text-lg font-bold text-[#1C1917] placeholder-[#A8A29E] outline-none focus:border-[#B45309] focus:bg-white"
+                  />
+                </div>
               </div>
 
               <div>
@@ -279,10 +334,20 @@ export function ContactsModal({
 
               <button
                 type="submit"
-                className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white shadow-sm transition active:bg-[#92400E]"
+                disabled={lookingUp}
+                className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white shadow-sm transition active:bg-[#92400E] disabled:opacity-60"
               >
-                <UserPlus className="h-4 w-4" />
-                {t.saveContactBtn}
+                {lookingUp ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    {t.lookingUpUser}
+                  </>
+                ) : (
+                  <>
+                    <UserPlus className="h-4 w-4" />
+                    {t.saveContactBtn}
+                  </>
+                )}
               </button>
             </form>
           </div>
@@ -303,15 +368,15 @@ export function ContactsModal({
             <div className="text-[11px] font-medium tracking-wider text-[#78716C] uppercase">
               {t.yourDocBeamId}
             </div>
-            <div className="font-mono-tabular mt-1 text-3xl font-bold tracking-[0.1em] text-[#1C1917]">
+            <div className="font-mono-tabular mt-1 text-2xl font-bold text-[#1C1917]">
               {formattedMyId}
             </div>
-            <p className="mt-1 text-xs font-medium text-[#57534E]">{profile.name}</p>
+            <p className="mt-1 text-xs font-medium text-[#57534E]">{profile.displayName}</p>
 
             <div className="mt-4 grid grid-cols-2 gap-2.5">
               <button
                 type="button"
-                onClick={() => void handleCopy(profile.id, 'id')}
+                onClick={() => void handleCopy(formattedMyId, 'id')}
                 className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-3 text-xs font-semibold text-[#1C1917] active:bg-[#EFEBE3]"
               >
                 {copiedTarget === 'id' ? (

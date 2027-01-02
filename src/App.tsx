@@ -1,18 +1,24 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ContactsModal, type ContactsModalTab } from './components/ContactsModal';
+import { App as CapApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
+import {
+  ContactsModal,
+  type ContactsModalTab,
+  type SaveContactInput,
+} from './components/ContactsModal';
 import { HomeScreen, type QuietInboxOffer } from './components/HomeScreen';
 import { OnboardingScreen } from './components/OnboardingScreen';
 import { ReceivePanel } from './components/ReceivePanel';
 import { SendPanel } from './components/SendPanel';
 import {
-  getOrCreateProfile,
   getSavedContacts,
-  normalizeDocBeamId,
+  getSavedProfile,
   parseAddContactPayload,
   removeSavedContact,
   saveProfile,
-  updateProfileName,
+  tryNormalizeHandle,
+  updateProfileDisplayName,
   upsertContact,
   type SavedContact,
   type UserProfile,
@@ -36,7 +42,14 @@ import {
   saveLanguage,
   type LangCode,
 } from './lib/i18n';
+import { computeMatchCode } from './lib/identity';
 import {
+  notifyIncomingOffer,
+  registerNotificationTapHandler,
+  requestNotificationPermission,
+} from './lib/notifications';
+import {
+  formatBytes,
   getPublicWebUrl,
   getTurnUrl,
   normalizeRoomCode,
@@ -59,7 +72,7 @@ function getDeepLinkCode(): string {
   }
 }
 
-function getDeepLinkAddContact(): { id: string; name: string } | null {
+function getDeepLinkAddContact(): { userId: string; name: string } | null {
   try {
     if (!window.location.search.includes('add=')) return null;
     return parseAddContactPayload(window.location.search);
@@ -71,66 +84,95 @@ function getDeepLinkAddContact(): { id: string; name: string } | null {
 export function App() {
   const [deepLinkCode, setDeepLinkCode] = useState<string>(() => getDeepLinkCode());
   const [lang, setLang] = useState<LangCode>(() => getSavedLanguage() ?? 'en');
-  const [profile, setProfile] = useState<UserProfile>(() => getOrCreateProfile());
+  const [profile, setProfile] = useState<UserProfile | null>(() => getSavedProfile());
   const [contacts, setContacts] = useState<SavedContact[]>(() => getSavedContacts());
   const [targetContact, setTargetContact] = useState<SavedContact | null>(null);
 
   const [contactsModalOpen, setContactsModalOpen] = useState<boolean>(() =>
-    Boolean(getDeepLinkAddContact())
+    Boolean(getSavedProfile() && getDeepLinkAddContact())
   );
   const [contactsModalTab, setContactsModalTab] = useState<ContactsModalTab>(() =>
     getDeepLinkAddContact() ? 'add' : 'myid'
   );
-  const [addPrefill, setAddPrefill] = useState<{ id: string; name: string } | null>(() =>
+  const [contactsScannerOpen, setContactsScannerOpen] = useState<boolean>(false);
+  const [receiveScannerOpen, setReceiveScannerOpen] = useState<boolean>(false);
+  const [addPrefill, setAddPrefill] = useState<{ userId: string; name: string } | null>(() =>
     getDeepLinkAddContact()
   );
 
   const [screen, setScreen] = useState<Screen>(() => {
-    const code = getDeepLinkCode();
-    if (code) return 'receive';
-    if (getDeepLinkAddContact()) return 'home';
-    return getSavedLanguage() ? 'home' : 'onboarding';
+    const savedProfile = getSavedProfile();
+    if (!savedProfile) return 'onboarding';
+    if (getDeepLinkCode()) return 'receive';
+    return 'home';
   });
 
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [strictFilter, setStrictFilterState] = useState<boolean>(() => getStrictFileFilter());
   const [publicUrl, setPublicUrlState] = useState<string>(() => getPublicWebUrl());
   const [turnUrl, setTurnUrlState] = useState<string>(() => getTurnUrl());
+  const [exitToastVisible, setExitToastVisible] = useState<boolean>(false);
 
   const [inboxStatus, setInboxStatus] = useState<InboxStatus>('connecting');
   const [inboxEpoch, setInboxEpoch] = useState<number>(0);
   const [inboxOffers, setInboxOffers] = useState<QuietInboxOffer[]>([]);
   const [quarantinedFiles, setQuarantinedFiles] = useState<CompletedFile[]>([]);
+
   const inboxRef = useRef<InboxHandle | null>(null);
+  const receiveScannerCloseRef = useRef<(() => void) | null>(null);
   const contactsRef = useRef<SavedContact[]>(contacts);
+  const lastBackPressRef = useRef<number>(0);
+  const exitToastTimerRef = useRef<number>(0);
+  const navStateRef = useRef({
+    screen,
+    settingsOpen,
+    contactsModalOpen,
+    contactsScannerOpen,
+    receiveScannerOpen,
+  });
+
   contactsRef.current = contacts;
+  navStateRef.current = {
+    screen,
+    settingsOpen,
+    contactsModalOpen,
+    contactsScannerOpen,
+    receiveScannerOpen,
+  };
 
   const t = TRANSLATIONS[lang];
+
+  const pushNavHistory = useCallback(() => {
+    try {
+      window.history.pushState({ docbeam: true }, '');
+    } catch {
+      // Ignore history API restrictions
+    }
+  }, []);
 
   // Silently wipe leftover quarantine cache entries on fresh app launch
   useEffect(() => {
     void wipeQuarantineCache();
   }, []);
 
-  // Quietly listen on personal inbox room while on Home screen (zero ringing, zero auto-download)
+  // Global persistent Quiet Inbox listener: mounted ONCE whenever profile exists
   useEffect(() => {
-    if (screen !== 'home') {
+    if (!profile) {
       inboxRef.current?.leave();
       inboxRef.current = null;
       return;
     }
 
     let disposed = false;
-    void listenToInbox(profile.id, {
+    void listenToInbox(profile, {
       onStatus: (next) => {
         if (!disposed) setInboxStatus(next);
       },
-      onOffer: (offer, replyDismiss) => {
+      onOffer: (offer, contact, replyDismiss) => {
         if (disposed) return;
-        const senderId = normalizeDocBeamId(offer.fromId);
-        const match = contactsRef.current.find((c) => normalizeDocBeamId(c.id) === senderId);
-        if (!match) return;
-        const senderName = match.name || offer.fromName;
+        const senderHandle = tryNormalizeHandle(offer.fromUserId);
+        if (!senderHandle) return;
+        const senderName = contact.displayName || offer.fromName || senderHandle;
         setInboxOffers((prev) => {
           const exists = prev.some((item) => item.offer.sessionCode === offer.sessionCode);
           if (exists) {
@@ -141,6 +183,15 @@ export function App() {
             );
           }
           return [{ offer, senderName, replyDismiss }, ...prev];
+        });
+
+        const matchCode = computeMatchCode(senderHandle, profile.userId, offer.sessionCode);
+        void notifyIncomingOffer({
+          fromUserId: senderHandle,
+          fileCount: offer.fileCount,
+          totalSizeLabel: formatBytes(offer.totalSize),
+          matchCode,
+          sessionCode: offer.sessionCode,
         });
       },
       onOfferCancel: (sessionCode) => {
@@ -161,11 +212,11 @@ export function App() {
       inboxRef.current?.leave();
       inboxRef.current = null;
     };
-  }, [inboxEpoch, profile.id, screen]);
+  }, [inboxEpoch, profile]);
 
   // Recover inbox listener on online / visibilitychange
   useEffect(() => {
-    if (screen !== 'home') return;
+    if (!profile) return;
     const verifyInbox = () => {
       if (document.visibilityState === 'hidden') return;
       if (!inboxRef.current || !inboxRef.current.isAlive()) {
@@ -178,7 +229,113 @@ export function App() {
       window.removeEventListener('online', verifyInbox);
       document.removeEventListener('visibilitychange', verifyInbox);
     };
-  }, [screen]);
+  }, [profile]);
+
+  const handleGoHome = useCallback(() => {
+    setDeepLinkCode('');
+    setTargetContact(null);
+    setSettingsOpen(false);
+    setReceiveScannerOpen(false);
+    setContactsScannerOpen(false);
+    setContactsModalOpen(false);
+    setScreen('home');
+  }, []);
+
+  // Tapping a local/web notification jumps straight to Home Quiet Inbox
+  useEffect(() => {
+    return registerNotificationTapHandler(() => {
+      if (!profile) return;
+      handleGoHome();
+    });
+  }, [handleGoHome, profile]);
+
+  const closeContactsModal = useCallback(() => {
+    setContactsScannerOpen(false);
+    setContactsModalOpen(false);
+    setAddPrefill(null);
+    if (window.location.search.includes('add=')) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
+
+  // Single unified Back handler for both Capacitor Android hardware Back and browser popstate
+  const handleGoBack = useCallback(() => {
+    const state = navStateRef.current;
+
+    if (state.settingsOpen) {
+      setSettingsOpen(false);
+      return;
+    }
+
+    if (state.contactsModalOpen) {
+      if (state.contactsScannerOpen) {
+        setContactsScannerOpen(false);
+      } else {
+        closeContactsModal();
+      }
+      return;
+    }
+
+    if (state.receiveScannerOpen) {
+      receiveScannerCloseRef.current?.();
+      setReceiveScannerOpen(false);
+      return;
+    }
+
+    if (state.screen === 'send' || state.screen === 'receive') {
+      handleGoHome();
+      return;
+    }
+
+    if (state.screen === 'home' && Capacitor.isNativePlatform()) {
+      const now = Date.now();
+      if (now - lastBackPressRef.current < 2000) {
+        void CapApp.exitApp();
+      } else {
+        lastBackPressRef.current = now;
+        setExitToastVisible(true);
+        if (exitToastTimerRef.current) {
+          window.clearTimeout(exitToastTimerRef.current);
+        }
+        exitToastTimerRef.current = window.setTimeout(() => {
+          setExitToastVisible(false);
+        }, 2000);
+      }
+    }
+  }, [closeContactsModal, handleGoHome]);
+
+  // Wire handleGoBack to Capacitor Android backButton and browser popstate
+  useEffect(() => {
+    const onPopState = () => {
+      handleGoBack();
+    };
+    window.addEventListener('popstate', onPopState);
+
+    let disposed = false;
+    let removeBackListener: (() => void) | null = null;
+    if (Capacitor.isNativePlatform()) {
+      void CapApp.addListener('backButton', () => {
+        handleGoBack();
+      }).then((listener) => {
+        if (disposed) {
+          void listener.remove();
+        } else {
+          removeBackListener = () => {
+            void listener.remove();
+          };
+        }
+      });
+    }
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('popstate', onPopState);
+      removeBackListener?.();
+      if (exitToastTimerRef.current) {
+        window.clearTimeout(exitToastTimerRef.current);
+      }
+    };
+  }, [handleGoBack]);
 
   const handleSelectLang = (next: LangCode) => {
     setLang(next);
@@ -193,18 +350,25 @@ export function App() {
     });
   };
 
-  const handleOnboardingContinue = (chosen: LangCode, name: string) => {
+  const handleOnboardingContinue = (chosen: LangCode, claimedProfile: UserProfile) => {
     handleSelectLang(chosen);
-    const updated = saveProfile({ id: profile.id, name });
-    setProfile(updated);
-    setScreen('home');
+    const saved = saveProfile(claimedProfile);
+    setProfile(saved);
+    void requestNotificationPermission();
+    const pendingAdd = getDeepLinkAddContact();
+    if (pendingAdd) {
+      setAddPrefill(pendingAdd);
+      setContactsModalTab('add');
+      setContactsModalOpen(true);
+    }
+    setScreen(deepLinkCode ? 'receive' : 'home');
   };
 
   const handleNameChange = (name: string) => {
-    setProfile((prev) => ({ ...prev, name }));
+    setProfile((prev) => (prev ? { ...prev, displayName: name } : prev));
     const cleaned = name.trim();
     if (cleaned) {
-      updateProfileName(cleaned);
+      updateProfileDisplayName(cleaned);
     }
   };
 
@@ -220,36 +384,35 @@ export function App() {
     setTurnUrl(val);
   };
 
-  const handleSaveContact = useCallback((id: string, name: string) => {
-    const next = upsertContact(id, name);
+  const handleSaveContact = useCallback((contact: SaveContactInput) => {
+    const next = upsertContact(contact);
     setContacts(next);
   }, []);
 
-  const handleRemoveContact = useCallback((id: string) => {
-    const next = removeSavedContact(id);
+  const handleRemoveContact = useCallback((userId: string) => {
+    const next = removeSavedContact(userId);
     setContacts(next);
-    const removedNorm = normalizeDocBeamId(id);
-    setInboxOffers((prev) =>
-      prev.filter((item) => normalizeDocBeamId(item.offer.fromId) !== removedNorm)
-    );
+    const removedNorm = tryNormalizeHandle(userId);
+    if (removedNorm) {
+      setInboxOffers((prev) =>
+        prev.filter((item) => tryNormalizeHandle(item.offer.fromUserId) !== removedNorm)
+      );
+    }
   }, []);
 
-  const handleGoHome = () => {
-    setDeepLinkCode('');
-    setTargetContact(null);
-    setSettingsOpen(false);
-    setScreen('home');
-  };
-
-  const handleAcceptOffer = useCallback((offer: OfferMessage) => {
-    const code = offer.sessionCode;
-    setInboxOffers((prev) => prev.filter((item) => item.offer.sessionCode !== code));
-    setSettingsOpen(false);
-    setContactsModalOpen(false);
-    setTargetContact(null);
-    setDeepLinkCode(code);
-    setScreen('receive');
-  }, []);
+  const handleAcceptOffer = useCallback(
+    (offer: OfferMessage) => {
+      const code = offer.sessionCode;
+      setInboxOffers((prev) => prev.filter((item) => item.offer.sessionCode !== code));
+      setSettingsOpen(false);
+      setContactsModalOpen(false);
+      setTargetContact(null);
+      setDeepLinkCode(code);
+      pushNavHistory();
+      setScreen('receive');
+    },
+    [pushNavHistory]
+  );
 
   const handleDismissOffer = useCallback((sessionCode: string) => {
     setInboxOffers((prev) => {
@@ -276,11 +439,19 @@ export function App() {
     setQuarantinedFiles((prev) => prev.filter((item) => item.id !== file.id));
   }, []);
 
-  if (screen === 'onboarding') {
+  const toast = exitToastVisible ? (
+    <div className="pointer-events-none fixed inset-x-0 bottom-8 z-50 flex justify-center px-4">
+      <div className="rounded-full bg-[#1C1917] px-4 py-2 text-xs font-semibold text-white shadow-lg">
+        {t.pressBackAgainExit}
+      </div>
+    </div>
+  ) : null;
+
+  if (screen === 'onboarding' || !profile) {
     return (
       <OnboardingScreen
         initialLang={lang}
-        initialName={profile.name}
+        initialName={profile?.displayName ?? ''}
         onContinue={handleOnboardingContinue}
       />
     );
@@ -288,31 +459,39 @@ export function App() {
 
   if (screen === 'send') {
     return (
-      <SendPanel
-        t={t}
-        publicUrl={publicUrl}
-        profile={profile}
-        contacts={contacts}
-        targetContact={targetContact}
-        onSaveContact={handleSaveContact}
-        onBack={handleGoHome}
-      />
+      <>
+        <SendPanel
+          t={t}
+          publicUrl={publicUrl}
+          profile={profile}
+          contacts={contacts}
+          targetContact={targetContact}
+          onSaveContact={handleSaveContact}
+          onBack={handleGoHome}
+        />
+        {toast}
+      </>
     );
   }
 
   if (screen === 'receive') {
     return (
-      <ReceivePanel
-        t={t}
-        profile={profile}
-        contacts={contacts}
-        autoConnectCode={deepLinkCode}
-        onSaveContact={handleSaveContact}
-        onAddQuarantinedFile={handleAddQuarantinedFile}
-        onSaveQuarantinedFile={handleSaveQuarantinedFile}
-        onDeleteQuarantinedFile={handleDeleteQuarantinedFile}
-        onBack={handleGoHome}
-      />
+      <>
+        <ReceivePanel
+          t={t}
+          profile={profile}
+          contacts={contacts}
+          autoConnectCode={deepLinkCode}
+          onSaveContact={handleSaveContact}
+          onScannerOpenChange={setReceiveScannerOpen}
+          scannerCloseRef={receiveScannerCloseRef}
+          onAddQuarantinedFile={handleAddQuarantinedFile}
+          onSaveQuarantinedFile={handleSaveQuarantinedFile}
+          onDeleteQuarantinedFile={handleDeleteQuarantinedFile}
+          onBack={handleGoHome}
+        />
+        {toast}
+      </>
     );
   }
 
@@ -330,7 +509,13 @@ export function App() {
         settingsOpen={settingsOpen}
         publicUrl={publicUrl}
         turnUrl={turnUrl}
-        onToggleSettings={() => setSettingsOpen((prev) => !prev)}
+        onToggleSettings={() =>
+          setSettingsOpen((prev) => {
+            const next = !prev;
+            if (next) pushNavHistory();
+            return next;
+          })
+        }
         onToggleStrictFilter={handleToggleStrictFilter}
         onSelectLang={handleSelectLang}
         onNameChange={handleNameChange}
@@ -344,28 +529,35 @@ export function App() {
           setSettingsOpen(false);
           setAddPrefill(null);
           setContactsModalTab('myid');
+          setContactsScannerOpen(false);
           setContactsModalOpen(true);
+          pushNavHistory();
         }}
         onOpenAddContact={() => {
           setSettingsOpen(false);
           setAddPrefill(null);
           setContactsModalTab('add');
+          setContactsScannerOpen(false);
           setContactsModalOpen(true);
+          pushNavHistory();
         }}
         onSendToContact={(contact) => {
           setSettingsOpen(false);
           setTargetContact(contact);
+          pushNavHistory();
           setScreen('send');
         }}
         onRemoveContact={handleRemoveContact}
         onChooseSend={() => {
           setSettingsOpen(false);
           setTargetContact(null);
+          pushNavHistory();
           setScreen('send');
         }}
         onChooseReceive={() => {
           setSettingsOpen(false);
           setDeepLinkCode('');
+          pushNavHistory();
           setScreen('receive');
         }}
       />
@@ -377,16 +569,17 @@ export function App() {
           publicUrl={publicUrl}
           initialTab={contactsModalTab}
           prefill={addPrefill}
-          onSaveContact={handleSaveContact}
-          onClose={() => {
-            setContactsModalOpen(false);
-            setAddPrefill(null);
-            if (window.location.search.includes('add=')) {
-              window.history.replaceState({}, '', window.location.pathname);
-            }
+          scannerOpen={contactsScannerOpen}
+          onScannerOpenChange={(open) => {
+            if (open) pushNavHistory();
+            setContactsScannerOpen(open);
           }}
+          onSaveContact={handleSaveContact}
+          onClose={closeContactsModal}
         />
       )}
+
+      {toast}
     </>
   );
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   ArrowLeft,
+  BadgeCheck,
   Camera,
   Link2,
   RefreshCw,
@@ -11,7 +12,9 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import type { SavedContact, UserProfile } from '../lib/contacts';
+import { formatHandle, tryNormalizeHandle, type SavedContact, type UserProfile } from '../lib/contacts';
+import { computeMatchCode, isRegistryConfigured, lookupUser } from '../lib/identity';
+import type { SaveContactInput } from './ContactsModal';
 import {
   createFileWriter,
   type CompletedFile,
@@ -56,7 +59,9 @@ interface ReceivePanelProps {
   profile: UserProfile;
   contacts: SavedContact[];
   autoConnectCode?: string;
-  onSaveContact: (id: string, name: string) => void;
+  onSaveContact: (contact: SaveContactInput) => void;
+  onScannerOpenChange?: (open: boolean) => void;
+  scannerCloseRef?: React.MutableRefObject<(() => void) | null>;
   onAddQuarantinedFile: (file: CompletedFile) => void;
   onSaveQuarantinedFile: (file: CompletedFile) => Promise<void>;
   onDeleteQuarantinedFile: (file: CompletedFile) => Promise<void>;
@@ -71,6 +76,8 @@ export function ReceivePanel({
   contacts,
   autoConnectCode = '',
   onSaveContact,
+  onScannerOpenChange,
+  scannerCloseRef,
   onAddQuarantinedFile,
   onSaveQuarantinedFile,
   onDeleteQuarantinedFile,
@@ -82,7 +89,7 @@ export function ReceivePanel({
   const [scannerOpen, setScannerOpen] = useState<boolean>(false);
   const [status, setStatus] = useState<TransferStatus>('idle');
   const [route, setRoute] = useState<ConnectionRoute>(null);
-  const [remotePeer, setRemotePeer] = useState<{ id: string; name: string } | null>(null);
+  const [remotePeer, setRemotePeer] = useState<{ userId: string; name: string } | null>(null);
   const [connectTimedOut, setConnectTimedOut] = useState<boolean>(false);
   const [senderPaused, setSenderPaused] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -126,6 +133,18 @@ export function ReceivePanel({
   const tRef = useRef(t);
   tRef.current = t;
   profileRef.current = profile;
+
+  useEffect(() => {
+    onScannerOpenChange?.(scannerOpen);
+  }, [onScannerOpenChange, scannerOpen]);
+
+  useEffect(() => {
+    if (!scannerCloseRef) return;
+    scannerCloseRef.current = () => setScannerOpen(false);
+    return () => {
+      scannerCloseRef.current = null;
+    };
+  }, [scannerCloseRef]);
 
   const clearTimers = useCallback(() => {
     if (connectTimeoutRef.current) {
@@ -357,11 +376,11 @@ export function ReceivePanel({
           setStatus('connected');
           scheduleRouteDetection(session, peerId);
 
-          // Exchange DocBeam ID & name for optional "Save to Contacts"
+          // Exchange DocBeam @userid & display name for verification & optional Save to Contacts
           void safeSendControl(session, peerId, {
             type: 'PEER_INFO',
-            id: profileRef.current.id,
-            name: profileRef.current.name,
+            id: profileRef.current.userId,
+            name: profileRef.current.displayName,
           });
         });
 
@@ -431,8 +450,9 @@ export function ReceivePanel({
           }
 
           if (raw.type === 'PEER_INFO') {
-            if (raw.id && raw.id !== profileRef.current.id) {
-              setRemotePeer({ id: raw.id, name: raw.name || raw.id });
+            const peerHandle = tryNormalizeHandle(raw.id);
+            if (peerHandle && peerHandle !== profileRef.current.userId) {
+              setRemotePeer({ userId: peerHandle, name: raw.name || peerHandle });
             }
             return;
           }
@@ -845,7 +865,38 @@ export function ReceivePanel({
     status === 'transferring' ||
     status === 'paused';
 
-  const remoteIsSaved = remotePeer ? contacts.some((c) => c.id === remotePeer.id) : false;
+  const remoteIsSaved = remotePeer ? contacts.some((c) => c.userId === remotePeer.userId) : false;
+  const activeSessionCode = normalizeRoomCode(codeInput);
+  const verifyMatchCode =
+    remotePeer && activeSessionCode.length === 6
+      ? computeMatchCode(remotePeer.userId, profile.userId, activeSessionCode)
+      : null;
+
+  const handleSaveRemotePeer = useCallback(async () => {
+    if (!remotePeer) return;
+    if (isRegistryConfigured()) {
+      try {
+        const lookedUp = await lookupUser(remotePeer.userId);
+        if (lookedUp) {
+          onSaveContact({
+            uid: lookedUp.uid,
+            userId: lookedUp.userId,
+            displayName: remotePeer.name || lookedUp.displayName,
+            publicKeyJwk: lookedUp.publicKeyJwk,
+          });
+          return;
+        }
+      } catch {
+        // Fallback below if lookup fails temporarily
+      }
+    }
+    onSaveContact({
+      uid: `local_${remotePeer.userId}`,
+      userId: remotePeer.userId,
+      displayName: remotePeer.name || remotePeer.userId,
+      publicKeyJwk: null,
+    });
+  }, [onSaveContact, remotePeer]);
 
   return (
     <div className="min-h-dvh bg-[#F7F5F0] text-[#1C1917]">
@@ -892,7 +943,27 @@ export function ReceivePanel({
                   <p className="text-sm font-semibold text-[#1C1917]">
                     {t.connectedWaitingTitle}
                   </p>
-                  <p className="mt-1 text-xs text-[#78716C]">{t.connectedWaitingDesc}</p>
+                  {remotePeer && (
+                    <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                          remoteIsSaved
+                            ? 'bg-[#F0FDF4] text-[#15803D]'
+                            : 'border border-[#E5E0D8] bg-[#FAF9F6] text-[#57534E]'
+                        }`}
+                      >
+                        {remoteIsSaved && <BadgeCheck className="h-3.5 w-3.5" />}
+                        {remoteIsSaved ? `${t.verifiedBadge} ` : ''}
+                        {formatHandle(remotePeer.userId)}
+                      </span>
+                      {verifyMatchCode && (
+                        <span className="font-mono-tabular inline-flex items-center rounded-full border border-[#E5E0D8] bg-[#FAF9F6] px-2.5 py-0.5 text-[11px] font-bold text-[#1C1917]">
+                          {t.verifyCodeLabel}: {verifyMatchCode}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <p className="mt-1.5 text-xs text-[#78716C]">{t.connectedWaitingDesc}</p>
                   <button
                     type="button"
                     onClick={handleDisconnectWaiting}
@@ -1013,6 +1084,27 @@ export function ReceivePanel({
                           </div>
                         )}
                       </>
+                    )}
+
+                    {remotePeer && (
+                      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                            remoteIsSaved
+                              ? 'bg-[#F0FDF4] text-[#15803D]'
+                              : 'border border-[#E5E0D8] bg-[#FAF9F6] text-[#57534E]'
+                          }`}
+                        >
+                          {remoteIsSaved && <BadgeCheck className="h-3 w-3" />}
+                          {remoteIsSaved ? `${t.verifiedBadge} ` : ''}
+                          {formatHandle(remotePeer.userId)}
+                        </span>
+                        {verifyMatchCode && (
+                          <span className="font-mono-tabular inline-flex items-center rounded-full border border-[#E5E0D8] bg-[#FAF9F6] px-2.5 py-0.5 text-[10px] font-bold text-[#1C1917]">
+                            {t.verifyCodeLabel}: {verifyMatchCode}
+                          </span>
+                        )}
+                      </div>
                     )}
 
                     {senderPaused && (
@@ -1159,14 +1251,33 @@ export function ReceivePanel({
                   ))}
                 </div>
 
+                {remotePeer && verifyMatchCode && (
+                  <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                        remoteIsSaved
+                          ? 'bg-[#F0FDF4] text-[#15803D]'
+                          : 'border border-[#E5E0D8] bg-[#FAF9F6] text-[#57534E]'
+                      }`}
+                    >
+                      {remoteIsSaved && <BadgeCheck className="h-3 w-3" />}
+                      {remoteIsSaved ? `${t.verifiedBadge} ` : ''}
+                      {formatHandle(remotePeer.userId)}
+                    </span>
+                    <span className="font-mono-tabular inline-flex items-center rounded-full border border-[#E5E0D8] bg-[#FAF9F6] px-2.5 py-0.5 text-[10px] font-bold text-[#1C1917]">
+                      {t.verifyCodeLabel}: {verifyMatchCode}
+                    </span>
+                  </div>
+                )}
+
                 {remotePeer && !remoteIsSaved && (
                   <button
                     type="button"
-                    onClick={() => onSaveContact(remotePeer.id, remotePeer.name)}
+                    onClick={() => void handleSaveRemotePeer()}
                     className="mt-3 flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3 text-xs font-semibold text-[#15803D] transition active:bg-[#DCFCE7]"
                   >
                     <UserPlus className="h-3.5 w-3.5" />
-                    Save {remotePeer.name} {t.saveToContactsBtn}
+                    Save {formatHandle(remotePeer.userId)} {t.saveToContactsBtn}
                   </button>
                 )}
 

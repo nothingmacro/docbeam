@@ -186,6 +186,19 @@ export interface Strings {
   saveAnywayUnsafe: string;
   confirmUnsafeSave: string;
   savedToDevice: string;
+  // Unique @userid, verification & back navigation
+  createUniqueUserId: string;
+  userIdLabel: string;
+  userIdHint: string;
+  handleAvailable: string;
+  handleTaken: string;
+  handleInvalid: string;
+  handleChecking: string;
+  verifiedBadge: string;
+  verifyCodeLabel: string;
+  pressBackAgainExit: string;
+  userNotFound: string;
+  lookingUpUser: string;
 }
 
 const en: Strings = {
@@ -348,6 +361,18 @@ const en: Strings = {
   saveAnywayUnsafe: 'Save anyway (unsafe)',
   confirmUnsafeSave: 'Save unsafe file',
   savedToDevice: 'Saved to device',
+  createUniqueUserId: 'Create Your Unique User ID',
+  userIdLabel: 'Unique User ID',
+  userIdHint: '3–20 chars: letters, numbers, underscores. No password needed.',
+  handleAvailable: 'Available',
+  handleTaken: 'Already taken',
+  handleInvalid: 'Use 3–20 letters, numbers, or _',
+  handleChecking: 'Checking…',
+  verifiedBadge: 'Verified',
+  verifyCodeLabel: 'Verify Code',
+  pressBackAgainExit: 'Press back again to exit',
+  userNotFound: 'User ID not found',
+  lookingUpUser: 'Looking up…',
 };
 
 const hi: Strings = {
@@ -510,6 +535,18 @@ const hi: Strings = {
   saveAnywayUnsafe: 'फिर भी सहेजें (असुरक्षित)',
   confirmUnsafeSave: 'असुरक्षित फ़ाइल सहेजें',
   savedToDevice: 'डिवाइस में सहेजा गया',
+  createUniqueUserId: 'अपनी यूनीक User ID बनाएं',
+  userIdLabel: 'यूनीक User ID',
+  userIdHint: '3–20 अक्षर: अंग्रेज़ी अक्षर, अंक, अंडरस्कोर। पासवर्ड ज़रूरी नहीं।',
+  handleAvailable: 'उपलब्ध है',
+  handleTaken: 'पहले से ली जा चुकी है',
+  handleInvalid: '3–20 अक्षर, अंक या _ उपयोग करें',
+  handleChecking: 'जाँच हो रही है…',
+  verifiedBadge: 'सत्यापित',
+  verifyCodeLabel: 'सत्यापन कोड',
+  pressBackAgainExit: 'बाहर निकलने के लिए फिर बैक दबाएं',
+  userNotFound: 'User ID नहीं मिली',
+  lookingUpUser: 'खोजा जा रहा है…',
 };
 
 const mr: Strings = {
@@ -672,6 +709,18 @@ const mr: Strings = {
   saveAnywayUnsafe: 'तरीही जतन करा (असुरक्षित)',
   confirmUnsafeSave: 'असुरक्षित फाइल जतन करा',
   savedToDevice: 'डिव्हाइसवर जतन झाले',
+  createUniqueUserId: 'तुमचा युनिक User ID तयार करा',
+  userIdLabel: 'युनिक User ID',
+  userIdHint: '3–20 अक्षरे: इंग्रजी अक्षरे, अंक, अंडरस्कोर. पासवर्ड आवश्यक नाही.',
+  handleAvailable: 'उपलब्ध आहे',
+  handleTaken: 'आधीच घेतलेला आहे',
+  handleInvalid: '3–20 अक्षरे, अंक किंवा _ वापरा',
+  handleChecking: 'तपासत आहे…',
+  verifiedBadge: 'सत्यापित',
+  verifyCodeLabel: 'सत्यापन कोड',
+  pressBackAgainExit: 'बाहेर पडण्यासाठी पुन्हा बॅक दाबा',
+  userNotFound: 'User ID सापडला नाही',
+  lookingUpUser: 'शोधत आहे…',
 };
 
 const bn: Strings = {
@@ -834,6 +883,18 @@ const bn: Strings = {
   saveAnywayUnsafe: 'তবুও সংরক্ষণ (অনিরাপদ)',
   confirmUnsafeSave: 'অনিরাপদ ফাইল সংরক্ষণ',
   savedToDevice: 'ডিভাইসে সংরক্ষিত',
+  createUniqueUserId: 'আপনার ইউনিক User ID তৈরি করুন',
+  userIdLabel: 'ইউনিক User ID',
+  userIdHint: '3–20 অক্ষর: ইংরেজি অক্ষর, সংখ্যা, আন্ডারস্কোর। পাসওয়ার্ড লাগবে না।',
+  handleAvailable: 'পাওয়া যাচ্ছে',
+  handleTaken: 'ইতিমধ্যেই নেওয়া হয়েছে',
+  handleInvalid: '3–20 অক্ষর, সংখ্যা বা _ ব্যবহার করুন',
+  handleChecking: 'যাচাই হচ্ছে…',
+  verifiedBadge: 'যাচাইকৃত',
+  verifyCodeLabel: 'যাচাই কোড',
+  pressBackAgainExit: 'বের হতে আবার ব্যাক চাপুন',
+  userNotFound: 'User ID পাওয়া যায়নি',
+  lookingUpUser: 'খোঁজা হচ্ছে…',
 };
 
 const ta: Strings = {
@@ -996,6 +1057,18 @@ const ta: Strings = {
   saveAnywayUnsafe: 'எப்படியும் சேமி (பாதுகாப்பற்றது)',
   confirmUnsafeSave: 'பாதுகாப்பற்றதை சேமி',
   savedToDevice: 'சாதனத்தில் சேமிக்கப்பட்டது',
+  createUniqueUserId: 'உங்கள் தனித்துவ User ID உருவாக்கவும்',
+  userIdLabel: 'தனித்துவ User ID',
+  userIdHint: '3–20 எழுத்துகள்: எழுத்துகள், எண்கள், அண்டர்ஸ்கோர். கடவுச்சொல் தேவையில்லை.',
+  handleAvailable: 'கிடைக்கிறது',
+  handleTaken: 'ஏற்கனவே எடுக்கப்பட்டது',
+  handleInvalid: '3–20 எழுத்துகள், எண்கள் அல்லது _ பயன்படுத்தவும்',
+  handleChecking: 'சரிபார்க்கிறது…',
+  verifiedBadge: 'சரிபார்க்கப்பட்டது',
+  verifyCodeLabel: 'சரிபார்ப்பு குறியீடு',
+  pressBackAgainExit: 'வெளியேற மீண்டும் பின் செல்ல அழுத்தவும்',
+  userNotFound: 'User ID காணப்படவில்லை',
+  lookingUpUser: 'தேடுகிறது…',
 };
 
 const te: Strings = {
@@ -1158,6 +1231,18 @@ const te: Strings = {
   saveAnywayUnsafe: 'అయినా సేవ్ చేయండి (అసురక్షితం)',
   confirmUnsafeSave: 'అసురక్షిత ఫైల్ సేవ్',
   savedToDevice: 'పరికరంలో సేవ్ అయింది',
+  createUniqueUserId: 'మీ ప్రత్యేక User ID సృష్టించండి',
+  userIdLabel: 'ప్రత్యేక User ID',
+  userIdHint: '3–20 అక్షరాలు: అక్షరాలు, సంఖ్యలు, అండర్‌స్కోర్. పాస్‌వర్డ్ అవసరం లేదు.',
+  handleAvailable: 'అందుబాటులో ఉంది',
+  handleTaken: 'ఇప్పటికే తీసుకోబడింది',
+  handleInvalid: '3–20 అక్షరాలు, సంఖ్యలు లేదా _ వాడండి',
+  handleChecking: 'తనిఖీ చేస్తోంది…',
+  verifiedBadge: 'ధృవీకరించబడింది',
+  verifyCodeLabel: 'ధృవీకరణ కోడ్',
+  pressBackAgainExit: 'నిష్క్రమించడానికి మళ్ళీ బ్యాక్ నొక్కండి',
+  userNotFound: 'User ID కనుగొనబడలేదు',
+  lookingUpUser: 'వెతుకుతోంది…',
 };
 
 export const TRANSLATIONS: Record<LangCode, Strings> = { en, hi, mr, bn, ta, te };

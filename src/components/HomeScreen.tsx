@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   ArrowDownToLine,
+  BadgeCheck,
   Inbox,
   QrCode,
   Send,
@@ -13,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  formatDocBeamId,
+  formatHandle,
   getInitials,
   type SavedContact,
   type UserProfile,
@@ -22,6 +23,7 @@ import { inspectFileMeta } from '../lib/fileSafety';
 import type { CompletedFile } from '../lib/fileWriter';
 import type { InboxStatus, OfferMessage } from '../lib/inboxService';
 import { LANGUAGES, type LangCode, type Strings } from '../lib/i18n';
+import { computeMatchCode } from '../lib/identity';
 import { formatBytes } from '../lib/p2pConfig';
 import { QuarantineFileCard } from './QuarantineFileCard';
 
@@ -56,7 +58,7 @@ interface HomeScreenProps {
   onOpenMyId: () => void;
   onOpenAddContact: () => void;
   onSendToContact: (contact: SavedContact) => void;
-  onRemoveContact: (id: string) => void;
+  onRemoveContact: (userId: string) => void;
   onChooseSend: () => void;
   onChooseReceive: () => void;
 }
@@ -140,6 +142,15 @@ export function HomeScreen({
 
           {settingsOpen && (
             <div className="absolute top-13 right-0 z-20 w-76 rounded-2xl border border-[#E5E0D8] bg-white p-3.5 shadow-lg">
+              <div className="mb-3 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-2.5 py-2">
+                <div className="text-[10px] font-semibold tracking-wider text-[#78716C] uppercase">
+                  {t.userIdLabel}
+                </div>
+                <div className="font-mono-tabular mt-0.5 text-sm font-bold text-[#1C1917]">
+                  {formatHandle(profile.userId)}
+                </div>
+              </div>
+
               <label
                 htmlFor="home-user-name"
                 className="mb-1.5 block text-[11px] font-semibold text-[#57534E]"
@@ -150,7 +161,7 @@ export function HomeScreen({
                 id="home-user-name"
                 type="text"
                 maxLength={32}
-                value={profile.name}
+                value={profile.displayName}
                 onChange={(e) => onNameChange(e.target.value)}
                 placeholder={t.yourNamePlaceholder}
                 className="mb-3 w-full rounded-lg border border-[#D6D0C5] bg-[#FAF9F6] px-2.5 py-2 text-xs font-medium text-[#1C1917] outline-none focus:border-[#B45309] focus:bg-white"
@@ -276,6 +287,11 @@ export function HomeScreen({
                   const firstBlockedWarning = metaResults.find(
                     (m) => m.safety.level === 'blocked'
                   )?.safety.warning;
+                  const matchCode = computeMatchCode(
+                    offer.fromUserId,
+                    profile.userId,
+                    offer.sessionCode
+                  );
 
                   return (
                     <div
@@ -291,7 +307,16 @@ export function HomeScreen({
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-sm font-bold text-[#1C1917]">{senderName}</p>
-                          <p className="font-mono-tabular text-[11px] text-[#78716C]">
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-[#F0FDF4] px-2 py-0.5 text-[10px] font-semibold text-[#15803D]">
+                              <BadgeCheck className="h-3 w-3" />
+                              {t.verifiedBadge} {formatHandle(offer.fromUserId)}
+                            </span>
+                            <span className="font-mono-tabular inline-flex items-center gap-1 rounded-full border border-[#E5E0D8] bg-white px-2 py-0.5 text-[10px] font-bold text-[#1C1917]">
+                              {t.verifyCodeLabel}: {matchCode}
+                            </span>
+                          </div>
+                          <p className="font-mono-tabular mt-1 text-[11px] text-[#78716C]">
                             {offer.fileCount}{' '}
                             {offer.fileCount === 1 ? t.fileSingular : t.filePlural} •{' '}
                             {formatBytes(offer.totalSize)}
@@ -439,7 +464,7 @@ export function HomeScreen({
               <div className="divide-y divide-[#F0ECE4]">
                 {contacts.map((contact) => (
                   <div
-                    key={contact.id}
+                    key={contact.userId}
                     className="flex items-center gap-2 py-2 first:pt-0 last:pb-0"
                   >
                     <button
@@ -448,14 +473,14 @@ export function HomeScreen({
                       className="flex min-h-12 min-w-0 flex-1 items-center gap-3 rounded-xl px-1.5 py-1 text-left transition active:bg-[#FAF9F6]"
                     >
                       <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#FEF3C7] text-sm font-bold text-[#92400E]">
-                        {getInitials(contact.name)}
+                        {getInitials(contact.displayName)}
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-semibold text-[#1C1917]">
-                          {contact.name}
+                          {contact.displayName}
                         </div>
                         <div className="font-mono-tabular text-[11px] text-[#78716C]">
-                          {formatDocBeamId(contact.id)}
+                          {formatHandle(contact.userId)}
                         </div>
                       </div>
                       <Send className="h-4 w-4 shrink-0 text-[#B45309]" />
@@ -463,8 +488,8 @@ export function HomeScreen({
 
                     <button
                       type="button"
-                      aria-label={`${t.removeContactAria} ${contact.name}`}
-                      onClick={() => onRemoveContact(contact.id)}
+                      aria-label={`${t.removeContactAria} ${contact.displayName}`}
+                      onClick={() => onRemoveContact(contact.userId)}
                       className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[#A8A29E] transition active:bg-[#FEF2F2] active:text-[#DC2626]"
                     >
                       <Trash2 className="h-4 w-4" />
