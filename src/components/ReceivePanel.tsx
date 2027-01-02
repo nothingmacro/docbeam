@@ -3,9 +3,8 @@ import Peer, { type DataConnection } from 'peerjs';
 import {
   AlertTriangle,
   ArrowDownToLine,
-  HardDriveDownload,
+  Camera,
   Link2,
-  QrCode,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -15,10 +14,8 @@ import {
 import {
   cleanupOpfsFile,
   createFileWriter,
-  requestSaveFileHandle,
   saveAllCompletedFiles,
   saveOrOpenCompletedFile,
-  supportsSaveFilePicker,
   type CompletedFile,
   type StreamFileWriter,
 } from '../lib/fileWriter';
@@ -31,21 +28,25 @@ import {
   roomCodeToPeerId,
 } from '../lib/p2pConfig';
 import {
-  ACK_INTERVAL_CHUNKS,
+  CHUNKS_PER_BLOCK,
   computeQueueProgress,
+  countVerifiedBlocks,
   createSha256Hasher,
+  createWakeLockController,
   decompressChunk,
+  findFirstUnverifiedBlock,
   isProtocolMessage,
   normalizeIncomingBytes,
   safeSend,
   type AckMessage,
+  type BlockAckMessage,
   type FileStartMessage,
   type ResumeFromMessage,
   type Sha256Hasher,
   type TransferProgress,
   type TransferStatus,
 } from '../lib/p2pTransfer';
-import { QrScannerPanel } from './QrScannerPanel';
+import { QrScanner } from './QrScanner';
 
 interface ReceivePanelProps {
   initialCode?: string;
@@ -53,22 +54,20 @@ interface ReceivePanelProps {
 }
 
 export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelProps) {
-  const canPickDiskFile = supportsSaveFilePicker();
-
   const [codeInput, setCodeInput] = useState<string>(() =>
     initialCode ? formatRoomCode(initialCode) : ''
   );
   const [scannerOpen, setScannerOpen] = useState<boolean>(false);
   const [status, setStatus] = useState<TransferStatus>('idle');
+  const [senderPaused, setSenderPaused] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [progress, setProgress] = useState<TransferProgress | null>(null);
   const [completedFiles, setCompletedFiles] = useState<CompletedFile[]>([]);
   const [canResume, setCanResume] = useState<boolean>(false);
-  const [pickedHandleName, setPickedHandleName] = useState<string | null>(null);
 
   const peerRef = useRef<Peer | null>(null);
   const connRef = useRef<DataConnection | null>(null);
-  const pickerHandleRef = useRef<FileSystemFileHandle | null>(null);
+  const wakeLockRef = useRef(createWakeLockController());
 
   const msgQueueRef = useRef<Promise<void>>(Promise.resolve());
   const queueIdRef = useRef<string>('');
@@ -78,6 +77,9 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
   const activeFileRef = useRef<FileStartMessage | null>(null);
   const writerRef = useRef<StreamFileWriter | null>(null);
   const hasherRef = useRef<Sha256Hasher | null>(null);
+  const blockBitmapRef = useRef<Uint8Array>(new Uint8Array(0));
+  const pendingBlockChunksRef = useRef<Uint8Array[]>([]);
+  const pendingBlockStartChunkRef = useRef<number>(0);
   const nextChunkIndexRef = useRef<number>(0);
   const fileBytesReceivedRef = useRef<number>(0);
   const startedAtRef = useRef<number>(0);
@@ -86,6 +88,8 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
   const wireBytesRef = useRef<number>(0);
   const lastEmitMsRef = useRef<number>(0);
   const cancelledRef = useRef<boolean>(false);
+  const autoReconnectCodeRef = useRef<string>('');
+  const autoReconnectTimerRef = useRef<number>(0);
 
   const updateStatus = useCallback(
     (next: TransferStatus) => {
@@ -102,6 +106,10 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
   }, [initialCode]);
 
   const teardownPeer = useCallback(() => {
+    if (autoReconnectTimerRef.current) {
+      window.clearTimeout(autoReconnectTimerRef.current);
+      autoReconnectTimerRef.current = 0;
+    }
     try {
       connRef.current?.close();
     } catch {
@@ -124,6 +132,9 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
     }
     activeFileRef.current = null;
     hasherRef.current = null;
+    blockBitmapRef.current = new Uint8Array(0);
+    pendingBlockChunksRef.current = [];
+    pendingBlockStartChunkRef.current = 0;
     nextChunkIndexRef.current = 0;
     fileBytesReceivedRef.current = 0;
   }, []);
@@ -131,9 +142,45 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
   useEffect(() => {
     return () => {
       teardownPeer();
+      void wakeLockRef.current.release();
       void discardActiveWriter();
     };
   }, [discardActiveWriter, teardownPeer]);
+
+  const flushPendingBlock = useCallback(
+    async (conn: DataConnection, activeFile: FileStartMessage, blockIndex: number) => {
+      const writer = writerRef.current;
+      const hasher = hasherRef.current;
+      if (!writer || !hasher) return;
+
+      const chunks = pendingBlockChunksRef.current;
+      pendingBlockChunksRef.current = [];
+      pendingBlockStartChunkRef.current = (blockIndex + 1) * CHUNKS_PER_BLOCK;
+
+      for (const raw of chunks) {
+        hasher.update(raw);
+      }
+
+      if (chunks.length > 0) {
+        await writer.writeVerifiedBlock(chunks);
+      }
+
+      if (blockIndex < blockBitmapRef.current.length) {
+        blockBitmapRef.current[blockIndex] = 1;
+      }
+
+      const verifiedCount = countVerifiedBlocks(blockBitmapRef.current);
+      const blockAck: BlockAckMessage = {
+        type: 'BLOCK_ACK',
+        queueId: activeFile.queueId,
+        fileIndex: activeFile.fileIndex,
+        blockIndex,
+        verifiedBlocks: verifiedCount,
+      };
+      safeSend(conn, blockAck);
+    },
+    []
+  );
 
   const connectToRoom = useCallback(
     (rawCode: string, preserveActiveFile: boolean) => {
@@ -147,7 +194,9 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
       setCodeInput(formatted);
       setScannerOpen(false);
       setNotice(null);
+      setSenderPaused(false);
       cancelledRef.current = false;
+      autoReconnectCodeRef.current = formatted;
 
       if (!preserveActiveFile) {
         void discardActiveWriter();
@@ -190,16 +239,35 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
 
           if (raw.type === 'CANCEL') {
             cancelledRef.current = true;
+            autoReconnectCodeRef.current = '';
             setCanResume(false);
+            setSenderPaused(false);
             setProgress(null);
             setNotice(raw.reason || 'Cancelled by sender');
+            void wakeLockRef.current.release();
             updateStatus('cancelled');
             void discardActiveWriter();
             teardownPeer();
             return;
           }
 
-          // Serialize async disk writes & SHA-256 hashing to guarantee strict byte order
+          if (raw.type === 'PAUSE') {
+            setSenderPaused(true);
+            void wakeLockRef.current.release();
+            updateStatus('paused');
+            return;
+          }
+
+          if (raw.type === 'RESUME') {
+            setSenderPaused(false);
+            startedAtRef.current = Date.now();
+            startQueueBytesRef.current = priorQueueBytesRef.current + fileBytesReceivedRef.current;
+            void wakeLockRef.current.acquire();
+            updateStatus('transferring');
+            return;
+          }
+
+          // Serialize async disk writes & block verification in strict FIFO order
           msgQueueRef.current = msgQueueRef.current
             .then(async () => {
               if (cancelledRef.current || connRef.current !== conn) return;
@@ -223,26 +291,36 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                   activeFileRef.current.queueId === raw.queueId &&
                   activeFileRef.current.fileIndex === raw.fileIndex &&
                   writerRef.current !== null &&
-                  nextChunkIndexRef.current > 0;
+                  blockBitmapRef.current.length === raw.totalBlocks;
 
-                if (!sameActive) {
+                let resumeBlockIndex = 0;
+                if (sameActive) {
+                  resumeBlockIndex = findFirstUnverifiedBlock(blockBitmapRef.current);
+                  // Drop only the incomplete in-flight block so bytes & SHA-256 stay duplicate-free
+                  pendingBlockChunksRef.current = [];
+                  pendingBlockStartChunkRef.current = resumeBlockIndex * CHUNKS_PER_BLOCK;
+                  nextChunkIndexRef.current = resumeBlockIndex * CHUNKS_PER_BLOCK;
+                  fileBytesReceivedRef.current = Math.min(
+                    nextChunkIndexRef.current * (64 * 1024),
+                    raw.size
+                  );
+                } else {
                   await discardActiveWriter();
                   activeFileRef.current = raw;
                   hasherRef.current = createSha256Hasher();
+                  blockBitmapRef.current = new Uint8Array(raw.totalBlocks);
+                  pendingBlockChunksRef.current = [];
+                  pendingBlockStartChunkRef.current = 0;
                   nextChunkIndexRef.current = 0;
                   fileBytesReceivedRef.current = 0;
-
-                  const usePickerHandle = raw.fileIndex === 0 ? pickerHandleRef.current : null;
-                  if (usePickerHandle) pickerHandleRef.current = null;
-                  setPickedHandleName(null);
-
-                  writerRef.current = await createFileWriter(raw.name, raw.mime, {
-                    pickerHandle: usePickerHandle,
-                  });
+                  writerRef.current = await createFileWriter(raw.name, raw.mime);
                 }
 
                 startedAtRef.current = Date.now();
-                startQueueBytesRef.current = priorQueueBytesRef.current + fileBytesReceivedRef.current;
+                startQueueBytesRef.current =
+                  priorQueueBytesRef.current + fileBytesReceivedRef.current;
+                setSenderPaused(false);
+                void wakeLockRef.current.acquire();
                 updateStatus('transferring');
 
                 setProgress(
@@ -259,6 +337,8 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                     compressed: raw.compressed,
                     rawBytesProcessed: rawBytesRef.current,
                     wireBytesProcessed: wireBytesRef.current,
+                    verifiedBlocks: resumeBlockIndex,
+                    totalBlocks: raw.totalBlocks,
                   })
                 );
 
@@ -266,7 +346,8 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                   type: 'RESUME_FROM',
                   queueId: raw.queueId,
                   fileIndex: raw.fileIndex,
-                  chunkIndex: nextChunkIndexRef.current,
+                  blockIndex: resumeBlockIndex,
+                  chunkIndex: resumeBlockIndex * CHUNKS_PER_BLOCK,
                 };
                 safeSend(conn, resumeMsg);
                 return;
@@ -274,10 +355,13 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
 
               if (raw.type === 'CHUNK') {
                 const activeFile = activeFileRef.current;
-                const writer = writerRef.current;
-                const hasher = hasherRef.current;
-                if (!activeFile || !writer || !hasher) return;
-                if (raw.queueId !== activeFile.queueId || raw.fileIndex !== activeFile.fileIndex) return;
+                if (!activeFile) return;
+                if (
+                  raw.queueId !== activeFile.queueId ||
+                  raw.fileIndex !== activeFile.fileIndex
+                ) {
+                  return;
+                }
                 if (raw.chunkIndex !== nextChunkIndexRef.current) return;
 
                 const wireBytes = await normalizeIncomingBytes(raw.buffer);
@@ -288,20 +372,29 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                     ? decompressChunk(wireBytes)
                     : wireBytes;
 
-                hasher.update(rawBytes);
-                if (rawBytes.byteLength > 0) {
-                  await writer.writeChunk(rawBytes);
-                }
+                // Keep copy inside the current 4 MB block buffer until block is complete
+                const chunkCopy = new Uint8Array(rawBytes.byteLength);
+                chunkCopy.set(rawBytes);
+                pendingBlockChunksRef.current.push(chunkCopy);
 
                 nextChunkIndexRef.current += 1;
-                fileBytesReceivedRef.current += rawBytes.byteLength;
-                rawBytesRef.current += rawBytes.byteLength;
+                fileBytesReceivedRef.current += chunkCopy.byteLength;
+                rawBytesRef.current += chunkCopy.byteLength;
                 wireBytesRef.current += wireBytes.byteLength;
+
+                const blockIndex = Math.floor(raw.chunkIndex / CHUNKS_PER_BLOCK);
+                const isLastChunkInBlock =
+                  (raw.chunkIndex + 1) % CHUNKS_PER_BLOCK === 0 ||
+                  nextChunkIndexRef.current === activeFile.totalChunks;
+
+                if (isLastChunkInBlock) {
+                  await flushPendingBlock(conn, activeFile, blockIndex);
+                }
 
                 const now = Date.now();
                 if (
                   now - lastEmitMsRef.current >= 80 ||
-                  nextChunkIndexRef.current === activeFile.totalChunks
+                  isLastChunkInBlock
                 ) {
                   lastEmitMsRef.current = now;
                   setProgress(
@@ -318,21 +411,10 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                       compressed: activeFile.compressed,
                       rawBytesProcessed: rawBytesRef.current,
                       wireBytesProcessed: wireBytesRef.current,
+                      verifiedBlocks: countVerifiedBlocks(blockBitmapRef.current),
+                      totalBlocks: activeFile.totalBlocks,
                     })
                   );
-                }
-
-                if (
-                  nextChunkIndexRef.current % ACK_INTERVAL_CHUNKS === 0 &&
-                  nextChunkIndexRef.current < activeFile.totalChunks
-                ) {
-                  const ack: AckMessage = {
-                    type: 'ACK',
-                    queueId: activeFile.queueId,
-                    fileIndex: activeFile.fileIndex,
-                    lastChunkIndex: nextChunkIndexRef.current - 1,
-                  };
-                  safeSend(conn, ack);
                 }
                 return;
               }
@@ -342,7 +424,20 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                 const writer = writerRef.current;
                 const hasher = hasherRef.current;
                 if (!activeFile || !writer || !hasher) return;
-                if (raw.queueId !== activeFile.queueId || raw.fileIndex !== activeFile.fileIndex) return;
+                if (
+                  raw.queueId !== activeFile.queueId ||
+                  raw.fileIndex !== activeFile.fileIndex
+                ) {
+                  return;
+                }
+
+                // Flush any remaining partial block (safety guard for 0-byte or edge files)
+                if (pendingBlockChunksRef.current.length > 0) {
+                  const lastBlock = Math.floor(
+                    pendingBlockStartChunkRef.current / CHUNKS_PER_BLOCK
+                  );
+                  await flushPendingBlock(conn, activeFile, lastBlock);
+                }
 
                 const computedDigest = hasher.hex();
                 const completed = await writer.finish({
@@ -357,6 +452,8 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                 writerRef.current = null;
                 activeFileRef.current = null;
                 hasherRef.current = null;
+                blockBitmapRef.current = new Uint8Array(0);
+                pendingBlockChunksRef.current = [];
                 priorQueueBytesRef.current += completed.size;
                 nextChunkIndexRef.current = 0;
                 fileBytesReceivedRef.current = 0;
@@ -372,14 +469,17 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                 safeSend(conn, finalAck);
 
                 if (raw.fileIndex + 1 >= totalFilesRef.current) {
+                  autoReconnectCodeRef.current = '';
                   setProgress(null);
                   setCanResume(false);
+                  void wakeLockRef.current.release();
                   updateStatus('completed');
                 }
               }
             })
             .catch((err) => {
               if (!cancelledRef.current) {
+                void wakeLockRef.current.release();
                 setNotice(err instanceof Error ? err.message : 'Write error while receiving file.');
                 updateStatus('error');
               }
@@ -389,11 +489,12 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
         conn.on('close', () => {
           if (connRef.current !== conn) return;
           connRef.current = null;
+          void wakeLockRef.current.release();
           if (cancelledRef.current) return;
 
-          if (activeFileRef.current && writerRef.current && nextChunkIndexRef.current > 0) {
+          if (activeFileRef.current && writerRef.current) {
             setCanResume(true);
-            setNotice('Connection dropped — partial file kept ready to resume.');
+            setNotice('Connection dropped — verified blocks saved. Ready to resume.');
             updateStatus('paused');
           } else {
             updateStatus('idle');
@@ -402,7 +503,8 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
 
         conn.on('error', () => {
           if (connRef.current !== conn) return;
-          if (activeFileRef.current && writerRef.current && nextChunkIndexRef.current > 0) {
+          void wakeLockRef.current.release();
+          if (activeFileRef.current && writerRef.current) {
             setCanResume(true);
             setNotice('Connection interrupted — tap Reconnect & Resume.');
             updateStatus('paused');
@@ -415,12 +517,13 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
 
       peer.on('error', (err: { type?: string; message?: string }) => {
         if (peerRef.current !== peer) return;
+        void wakeLockRef.current.release();
         if (err.type === 'peer-unavailable') {
           setNotice('Room not found — confirm the sender screen is open.');
         } else {
           setNotice(err.message || 'Signaling error. Try again.');
         }
-        if (activeFileRef.current && writerRef.current && nextChunkIndexRef.current > 0) {
+        if (activeFileRef.current && writerRef.current) {
           setCanResume(true);
           updateStatus('paused');
         } else {
@@ -428,11 +531,46 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
         }
       });
     },
-    [discardActiveWriter, teardownPeer, updateStatus]
+    [discardActiveWriter, flushPendingBlock, teardownPeer, updateStatus]
   );
+
+  // Auto-attempt PeerJS reconnect when device comes back online mid-transfer
+  useEffect(() => {
+    const onOnline = () => {
+      if (
+        cancelledRef.current ||
+        !activeFileRef.current ||
+        !writerRef.current ||
+        !autoReconnectCodeRef.current
+      ) {
+        return;
+      }
+      if (connRef.current?.open) return;
+
+      if (autoReconnectTimerRef.current) {
+        window.clearTimeout(autoReconnectTimerRef.current);
+      }
+      autoReconnectTimerRef.current = window.setTimeout(() => {
+        if (!cancelledRef.current && activeFileRef.current && writerRef.current) {
+          connectToRoom(autoReconnectCodeRef.current, true);
+        }
+      }, 600);
+    };
+
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      if (autoReconnectTimerRef.current) {
+        window.clearTimeout(autoReconnectTimerRef.current);
+      }
+    };
+  }, [connectToRoom]);
 
   const handleCancelReceiving = useCallback(() => {
     cancelledRef.current = true;
+    autoReconnectCodeRef.current = '';
+    setSenderPaused(false);
+    void wakeLockRef.current.release();
     const conn = connRef.current;
     if (conn && conn.open) {
       safeSend(conn, { type: 'CANCEL', reason: 'Cancelled by receiver' });
@@ -445,19 +583,14 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
     updateStatus('cancelled');
   }, [discardActiveWriter, teardownPeer, updateStatus]);
 
-  const handlePickDiskLocation = useCallback(async () => {
-    const handle = await requestSaveFileHandle();
-    if (handle) {
-      pickerHandleRef.current = handle;
-      setPickedHandleName(handle.name);
-    }
-  }, []);
-
   const handleReset = useCallback(() => {
     for (const file of completedFiles) {
       void cleanupOpfsFile(file.opfsName);
     }
     cancelledRef.current = false;
+    autoReconnectCodeRef.current = '';
+    setSenderPaused(false);
+    void wakeLockRef.current.release();
     teardownPeer();
     void discardActiveWriter();
     setCompletedFiles([]);
@@ -476,57 +609,89 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
   }, []);
 
   const isActiveView =
-    status === 'connecting' || status === 'connected' || status === 'transferring' || status === 'paused';
+    status === 'connecting' ||
+    status === 'connected' ||
+    status === 'transferring' ||
+    status === 'paused';
 
   return (
     <div className="space-y-4">
-      {/* Active Receive / Progress View */}
       {isActiveView ? (
         <div className="space-y-3">
           <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
             <div className="mb-1 flex items-center justify-between gap-2">
               <span className="truncate text-sm font-semibold text-[#1C1917]">
                 {progress
-                  ? `Receiving ${progress.fileIndex + 1} of ${progress.totalFiles} • ${progress.fileName}`
+                  ? `File ${progress.fileIndex + 1} of ${progress.totalFiles} • ${progress.fileName}`
                   : status === 'connecting'
                     ? 'Connecting…'
                     : 'Connected — waiting for files…'}
               </span>
               {progress && (
                 <span className="font-mono-tabular shrink-0 text-sm font-bold text-[#B45309]">
-                  {Math.round(progress.percent)}%
+                  {Math.round(progress.queuePercent)}%
                 </span>
               )}
             </div>
 
             {progress && (
               <>
-                <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-[#ECE7DE]">
-                  <div
-                    className="h-full rounded-full bg-[#B45309] transition-all duration-150"
-                    style={{ width: `${progress.percent}%` }}
-                  />
+                <div className="mt-3 space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-[#78716C]">
+                    <span>Current file</span>
+                    <span className="font-mono-tabular">
+                      {Math.round(progress.filePercent)}%
+                    </span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-[#ECE7DE]">
+                    <div
+                      className="h-full rounded-full bg-[#B45309] transition-all duration-150"
+                      style={{ width: `${progress.filePercent}%` }}
+                    />
+                  </div>
                 </div>
+
+                {progress.totalFiles > 1 && (
+                  <div className="mt-2.5 space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-[#78716C]">
+                      <span>Overall queue</span>
+                      <span className="font-mono-tabular">
+                        {formatBytes(progress.queueBytesDone)} /{' '}
+                        {formatBytes(progress.queueTotalBytes)}
+                      </span>
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-[#ECE7DE]">
+                      <div
+                        className="h-full rounded-full bg-[#1C1917]/75 transition-all duration-150"
+                        style={{ width: `${progress.queuePercent}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="mt-3.5 grid grid-cols-3 gap-2 text-center">
                   <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
                     <div className="text-[10px] font-medium text-[#78716C] uppercase">Speed</div>
                     <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
-                      {progress.speedBps > 0
-                        ? `${(progress.speedBps / (1024 * 1024)).toFixed(2)} MB/s`
-                        : '—'}
+                      {senderPaused || status === 'paused'
+                        ? 'Paused'
+                        : progress.speedBps > 0
+                          ? `${(progress.speedBps / (1024 * 1024)).toFixed(2)} MB/s`
+                          : '—'}
                     </div>
                   </div>
                   <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
-                    <div className="text-[10px] font-medium text-[#78716C] uppercase">Received</div>
+                    <div className="text-[10px] font-medium text-[#78716C] uppercase">Blocks</div>
                     <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
-                      {formatBytes(progress.queueBytesDone)}
+                      {progress.verifiedBlocks}/{progress.totalBlocks}
                     </div>
                   </div>
                   <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
                     <div className="text-[10px] font-medium text-[#78716C] uppercase">ETA</div>
                     <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
-                      {status === 'paused' ? 'Paused' : formatDuration(progress.etaSec)}
+                      {senderPaused || status === 'paused'
+                        ? 'Paused'
+                        : formatDuration(progress.etaSec)}
                     </div>
                   </div>
                 </div>
@@ -534,12 +699,15 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                 {progress.compressed && progress.wireSavedPercent > 0 && (
                   <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[#F0FDF4] px-2.5 py-1 text-[11px] font-semibold text-[#15803D]">
                     <Sparkles className="h-3.5 w-3.5" />
-                    Auto-unpacked losslessly · −{progress.wireSavedPercent}% bandwidth
+                    Auto-lossless · −{progress.wireSavedPercent}% data
                   </div>
                 )}
               </>
             )}
 
+            {senderPaused && (
+              <p className="mt-3 text-xs text-[#92400E]">Paused by sender.</p>
+            )}
             {notice && <p className="mt-3 text-xs text-[#78716C]">{notice}</p>}
           </section>
 
@@ -547,7 +715,7 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
             <button
               type="button"
               onClick={() => connectToRoom(codeInput, true)}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 py-3.5 text-sm font-semibold text-white active:bg-[#92400E]"
+              className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white active:bg-[#92400E]"
             >
               <RefreshCw className="h-4 w-4" />
               Reconnect &amp; Resume
@@ -557,7 +725,7 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
           <button
             type="button"
             onClick={handleCancelReceiving}
-            className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3.5 text-sm font-semibold text-[#DC2626] transition active:bg-[#FEE2E2]"
+            className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 text-sm font-semibold text-[#DC2626] transition active:bg-[#FEE2E2]"
           >
             <X className="h-4 w-4" />
             Cancel Receiving
@@ -565,7 +733,6 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
         </div>
       ) : (
         <>
-          {/* Join / Scan Card */}
           {completedFiles.length === 0 && (
             <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
               <form
@@ -587,12 +754,12 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                   autoCapitalize="characters"
                   autoCorrect="off"
                   spellCheck={false}
-                  className="font-mono-tabular w-full rounded-xl border border-[#D6D0C5] bg-[#FAF9F6] px-4 py-3.5 text-center text-2xl font-bold tracking-[0.16em] text-[#1C1917] placeholder-[#A8A29E] outline-none focus:border-[#B45309] focus:bg-white"
+                  className="font-mono-tabular min-h-14 w-full rounded-xl border border-[#D6D0C5] bg-[#FAF9F6] px-4 text-center text-2xl font-bold tracking-[0.16em] text-[#1C1917] placeholder-[#A8A29E] outline-none focus:border-[#B45309] focus:bg-white"
                 />
 
                 <button
                   type="submit"
-                  className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 py-3.5 text-sm font-semibold text-white transition active:bg-[#92400E]"
+                  className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white transition active:bg-[#92400E]"
                 >
                   <Link2 className="h-4 w-4" />
                   Connect
@@ -606,7 +773,7 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
               </div>
 
               {scannerOpen ? (
-                <QrScannerPanel
+                <QrScanner
                   onDetected={(raw) => {
                     connectToRoom(raw, false);
                   }}
@@ -619,23 +786,10 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                     setNotice(null);
                     setScannerOpen(true);
                   }}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-4 py-3 text-sm font-semibold text-[#1C1917] transition active:bg-[#EFEBE3]"
+                  className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-4 text-sm font-semibold text-[#1C1917] transition active:bg-[#EFEBE3]"
                 >
-                  <QrCode className="h-4 w-4 text-[#B45309]" />
+                  <Camera className="h-4 w-4 text-[#B45309]" />
                   Scan QR Code
-                </button>
-              )}
-
-              {canPickDiskFile && (
-                <button
-                  type="button"
-                  onClick={() => void handlePickDiskLocation()}
-                  className="mt-3 flex w-full items-center justify-center gap-1.5 text-xs font-medium text-[#78716C] hover:text-[#1C1917]"
-                >
-                  <HardDriveDownload className="h-3.5 w-3.5" />
-                  {pickedHandleName
-                    ? `Streaming straight to: ${pickedHandleName}`
-                    : 'Save straight to disk (desktop)'}
                 </button>
               )}
             </section>
@@ -649,10 +803,9 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
         </>
       )}
 
-      {/* Completed Files List (Shown when finished or incrementally as files complete) */}
       {completedFiles.length > 0 && !isActiveView && (
         <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex items-center justify-between gap-2">
             <h2 className="text-xs font-semibold tracking-wider text-[#78716C] uppercase">
               Received ({completedFiles.length})
             </h2>
@@ -660,7 +813,7 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
               <button
                 type="button"
                 onClick={() => void saveAllCompletedFiles(completedFiles)}
-                className="inline-flex items-center gap-1 rounded-lg bg-[#B45309] px-3 py-1.5 text-xs font-semibold text-white active:bg-[#92400E]"
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-[#B45309] px-3 text-xs font-semibold text-white active:bg-[#92400E]"
               >
                 <ArrowDownToLine className="h-3.5 w-3.5" />
                 Save All
@@ -683,12 +836,12 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                   </div>
 
                   {file.intact ? (
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#F0FDF4] px-2 py-0.5 text-[11px] font-semibold text-[#15803D]">
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#F0FDF4] px-2.5 py-0.5 text-[11px] font-semibold text-[#15803D]">
                       <ShieldCheck className="h-3.5 w-3.5" />
                       100% Intact
                     </span>
                   ) : (
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#FEF2F2] px-2 py-0.5 text-[11px] font-semibold text-[#DC2626]">
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#FEF2F2] px-2.5 py-0.5 text-[11px] font-semibold text-[#DC2626]">
                       <AlertTriangle className="h-3.5 w-3.5" />
                       Hash Mismatch
                     </span>
@@ -698,10 +851,10 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
                 <button
                   type="button"
                   onClick={() => void handleSaveOne(file)}
-                  className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#E5E0D8] bg-white px-3 py-2 text-xs font-semibold text-[#1C1917] active:bg-[#F3EFE8]"
+                  className="mt-2.5 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-lg border border-[#E5E0D8] bg-white px-3 text-xs font-semibold text-[#1C1917] active:bg-[#F3EFE8]"
                 >
-                  <ArrowDownToLine className="h-3.5 w-3.5 text-[#B45309]" />
-                  {file.storage === 'picker' ? 'Saved to Disk' : 'Save / Open'}
+                  <ArrowDownToLine className="h-4 w-4 text-[#B45309]" />
+                  Open / Save
                 </button>
               </div>
             ))}
@@ -710,7 +863,7 @@ export function ReceivePanel({ initialCode = '', onStatusChange }: ReceivePanelP
           <button
             type="button"
             onClick={handleReset}
-            className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-4 py-2.5 text-xs font-semibold text-[#57534E] active:bg-[#EFEBE3]"
+            className="mt-3 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-4 text-xs font-semibold text-[#57534E] active:bg-[#EFEBE3]"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Receive More

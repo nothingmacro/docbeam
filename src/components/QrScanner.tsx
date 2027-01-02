@@ -3,12 +3,12 @@ import jsQR from 'jsqr';
 import { CameraOff, X } from 'lucide-react';
 import { normalizeRoomCode } from '../lib/p2pConfig';
 
-interface QrScannerPanelProps {
+interface QrScannerProps {
   onDetected: (rawCode: string) => void;
   onClose: () => void;
 }
 
-export function QrScannerPanel({ onDetected, onClose }: QrScannerPanelProps) {
+export function QrScanner({ onDetected, onClose }: QrScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const detectedRef = useRef<boolean>(false);
@@ -81,7 +81,7 @@ export function QrScannerPanel({ onDetected, onClose }: QrScannerPanelProps) {
 
     const startCamera = async () => {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        setErrorMsg('Camera unavailable — enter the code manually instead.');
+        setErrorMsg('Camera access denied — enter the room code manually.');
         setStarting(false);
         return;
       }
@@ -108,13 +108,8 @@ export function QrScannerPanel({ onDetected, onClose }: QrScannerPanelProps) {
         await video.play();
         setStarting(false);
         rafId = window.requestAnimationFrame(scanLoop);
-      } catch (err) {
-        const name = err instanceof Error ? err.name : '';
-        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-          setErrorMsg('Camera permission denied — enter the code manually instead.');
-        } else {
-          setErrorMsg('Camera unavailable — enter the code manually instead.');
-        }
+      } catch {
+        setErrorMsg('Camera access denied — enter the room code manually.');
         setStarting(false);
       }
     };
@@ -129,12 +124,12 @@ export function QrScannerPanel({ onDetected, onClose }: QrScannerPanelProps) {
 
   return (
     <div className="rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] p-3">
-      <div className="mb-2 flex items-center justify-between">
+      <div className="mb-2.5 flex items-center justify-between gap-2">
         <span className="text-xs font-semibold text-[#1C1917]">Point camera at QR code</span>
         <button
           type="button"
           onClick={onClose}
-          className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D8] bg-white px-2.5 py-1 text-xs font-medium text-[#57534E] active:bg-[#F3EFE8]"
+          className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-[#E5E0D8] bg-white px-3 text-xs font-semibold text-[#57534E] active:bg-[#F3EFE8]"
         >
           <X className="h-3.5 w-3.5" />
           Close Scanner
@@ -157,13 +152,12 @@ export function QrScannerPanel({ onDetected, onClose }: QrScannerPanelProps) {
           />
           <canvas ref={canvasRef} className="hidden" />
 
-          {/* Clean corner viewfinder overlay */}
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <div className="relative h-48 w-48">
-              <span className="absolute top-0 left-0 h-7 w-7 rounded-tl-md border-t-3 border-l-3 border-white/90" />
-              <span className="absolute top-0 right-0 h-7 w-7 rounded-tr-md border-t-3 border-r-3 border-white/90" />
-              <span className="absolute bottom-0 left-0 h-7 w-7 rounded-bl-md border-b-3 border-l-3 border-white/90" />
-              <span className="absolute right-0 bottom-0 h-7 w-7 rounded-br-md border-r-3 border-b-3 border-white/90" />
+              <span className="absolute top-0 left-0 h-7 w-7 rounded-tl-md border-t-[3px] border-l-[3px] border-white/95" />
+              <span className="absolute top-0 right-0 h-7 w-7 rounded-tr-md border-t-[3px] border-r-[3px] border-white/95" />
+              <span className="absolute bottom-0 left-0 h-7 w-7 rounded-bl-md border-b-[3px] border-l-[3px] border-white/95" />
+              <span className="absolute right-0 bottom-0 h-7 w-7 rounded-br-md border-r-[3px] border-b-[3px] border-white/95" />
             </div>
           </div>
 

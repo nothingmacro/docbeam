@@ -20,7 +20,7 @@ const STATUS_BADGE: Record<TransferStatus, { label: string; dot: string; style: 
     style: 'bg-[#EFECE6] text-[#57534E]',
   },
   waiting: {
-    label: 'Waiting',
+    label: 'Ready',
     dot: 'bg-[#D97706]',
     style: 'bg-[#FEF3C7]/70 text-[#92400E]',
   },
@@ -114,13 +114,13 @@ export function App() {
             type="button"
             aria-label="Receiver Web URL settings"
             onClick={() => setSettingsOpen((prev) => !prev)}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-[#78716C] transition active:bg-[#E5E0D8]/70 active:text-[#1C1917]"
+            className="flex h-11 w-11 items-center justify-center rounded-xl text-[#78716C] transition active:bg-[#E5E0D8]/70 active:text-[#1C1917]"
           >
             {settingsOpen ? <X className="h-4 w-4" /> : <Settings className="h-4 w-4" />}
           </button>
 
           {settingsOpen && (
-            <div className="absolute top-10 right-0 z-20 w-72 rounded-xl border border-[#E5E0D8] bg-white p-3 shadow-lg">
+            <div className="absolute top-12 right-0 z-20 w-72 rounded-xl border border-[#E5E0D8] bg-white p-3 shadow-lg">
               <label
                 htmlFor="public-url-input"
                 className="mb-1.5 block text-[11px] font-semibold text-[#57534E]"
@@ -151,7 +151,7 @@ export function App() {
           <button
             type="button"
             onClick={() => setActiveTab('send')}
-            className={`rounded-full py-2 text-sm font-semibold transition ${
+            className={`min-h-11 rounded-full py-2 text-sm font-semibold transition ${
               activeTab === 'send'
                 ? 'bg-white text-[#1C1917] shadow-[0_1px_2px_rgba(28,25,23,0.08)]'
                 : 'text-[#78716C]'
@@ -163,7 +163,7 @@ export function App() {
           <button
             type="button"
             onClick={() => setActiveTab('receive')}
-            className={`rounded-full py-2 text-sm font-semibold transition ${
+            className={`min-h-11 rounded-full py-2 text-sm font-semibold transition ${
               activeTab === 'receive'
                 ? 'bg-white text-[#1C1917] shadow-[0_1px_2px_rgba(28,25,23,0.08)]'
                 : 'text-[#78716C]'
