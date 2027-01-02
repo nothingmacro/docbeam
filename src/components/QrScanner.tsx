@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import { CameraOff, X } from 'lucide-react';
+import type { Strings } from '../lib/i18n';
 import { normalizeRoomCode } from '../lib/p2pConfig';
 
 interface QrScannerProps {
+  t: Strings;
   onDetected: (rawCode: string) => void;
   onClose: () => void;
 }
 
-export function QrScanner({ onDetected, onClose }: QrScannerProps) {
+export function QrScanner({ t, onDetected, onClose }: QrScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const detectedRef = useRef<boolean>(false);
@@ -64,11 +66,11 @@ export function QrScanner({ onDetected, onClose }: QrScannerProps) {
               inversionAttempts: 'dontInvert',
             });
             if (decoded?.data) {
-              const norm = normalizeRoomCode(decoded.data);
-              if (norm.length >= 4) {
+              const digits = normalizeRoomCode(decoded.data);
+              if (digits.length === 6) {
                 detectedRef.current = true;
                 stopTracks();
-                onDetectedRef.current(decoded.data);
+                onDetectedRef.current(digits);
                 return;
               }
             }
@@ -81,7 +83,7 @@ export function QrScanner({ onDetected, onClose }: QrScannerProps) {
 
     const startCamera = async () => {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        setErrorMsg('Camera access denied — enter the room code manually.');
+        setErrorMsg(t.cameraDenied);
         setStarting(false);
         return;
       }
@@ -109,7 +111,7 @@ export function QrScanner({ onDetected, onClose }: QrScannerProps) {
         setStarting(false);
         rafId = window.requestAnimationFrame(scanLoop);
       } catch {
-        setErrorMsg('Camera access denied — enter the room code manually.');
+        setErrorMsg(t.cameraDenied);
         setStarting(false);
       }
     };
@@ -120,19 +122,19 @@ export function QrScanner({ onDetected, onClose }: QrScannerProps) {
       active = false;
       stopTracks();
     };
-  }, []);
+  }, [t.cameraDenied]);
 
   return (
     <div className="rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] p-3">
       <div className="mb-2.5 flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold text-[#1C1917]">Point camera at QR code</span>
+        <span className="text-xs font-semibold text-[#1C1917]">{t.pointCamera}</span>
         <button
           type="button"
           onClick={onClose}
           className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-[#E5E0D8] bg-white px-3 text-xs font-semibold text-[#57534E] active:bg-[#F3EFE8]"
         >
           <X className="h-3.5 w-3.5" />
-          Close Scanner
+          {t.closeScanner}
         </button>
       </div>
 
@@ -163,7 +165,7 @@ export function QrScanner({ onDetected, onClose }: QrScannerProps) {
 
           {starting && (
             <div className="absolute inset-0 flex items-center justify-center bg-[#1C1917]/60 text-xs font-medium text-white">
-              Starting camera…
+              {t.startingCamera}
             </div>
           )}
         </div>

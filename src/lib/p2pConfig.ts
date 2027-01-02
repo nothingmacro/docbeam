@@ -2,8 +2,8 @@ import { Capacitor } from '@capacitor/core';
 import type { PeerOptions } from 'peerjs';
 
 export const PUBLIC_URL_STORAGE_KEY = 'docbeam_public_url';
-export const DEFAULT_PUBLIC_URL = 'https://docbeam.vercel.app';
-export const PEER_ID_PREFIX = 'docbeam-v1-';
+export const DEFAULT_PUBLIC_URL = 'https://docbeam-rho.vercel.app';
+export const PEER_ID_PREFIX = 'docbeam-v2-';
 
 export const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -79,26 +79,29 @@ export function setPublicWebUrl(rawUrl: string): string {
   return cleaned;
 }
 
-const ROOM_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-
+/**
+ * Generates a unique 6-digit numeric room code, e.g. "482917".
+ */
 export function generateRoomCode(): string {
-  const bytes = new Uint8Array(4);
+  const bytes = new Uint32Array(1);
   crypto.getRandomValues(bytes);
-  let suffix = '';
-  for (let i = 0; i < 4; i++) {
-    suffix += ROOM_ALPHABET[bytes[i] % ROOM_ALPHABET.length];
-  }
-  return `DB-${suffix}`;
+  const num = bytes[0] % 1_000_000;
+  return num.toString().padStart(6, '0');
 }
 
+/**
+ * Extracts up to 6 numeric digits from a plain code ("482 917", "482-917")
+ * or a shared URL containing "?code=482917".
+ */
 export function normalizeRoomCode(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
 
-  // Support pasting a full share link such as https://docbeam.vercel.app/?code=DB-7K9P
   if (trimmed.includes('code=')) {
     try {
-      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://example.com/${trimmed.replace(/^\?/, '')}`);
+      const parsed = new URL(
+        trimmed.startsWith('http') ? trimmed : `https://example.com/${trimmed.replace(/^\?/, '')}`
+      );
       const codeParam = parsed.searchParams.get('code');
       if (codeParam) return normalizeRoomCode(codeParam);
     } catch {
@@ -107,20 +110,16 @@ export function normalizeRoomCode(input: string): string {
     }
   }
 
-  const alnum = trimmed.toUpperCase().replace(/[^A-Z0-9]/g, '');
-  if (!alnum) return '';
-  if (alnum.length === 4) {
-    return `DB${alnum}`;
-  }
-  return alnum;
+  return trimmed.replace(/\D/g, '').slice(0, 6);
 }
 
+/**
+ * Displays a 6-digit code as two readable groups of 3 digits: "482 917".
+ */
 export function formatRoomCode(raw: string): string {
-  const norm = normalizeRoomCode(raw);
-  if (norm.startsWith('DB') && norm.length === 6) {
-    return `DB-${norm.slice(2)}`;
-  }
-  return norm;
+  const digits = normalizeRoomCode(raw);
+  if (digits.length <= 3) return digits;
+  return `${digits.slice(0, 3)} ${digits.slice(3)}`;
 }
 
 export function roomCodeToPeerId(roomCode: string): string {
@@ -129,8 +128,8 @@ export function roomCodeToPeerId(roomCode: string): string {
 
 export function buildShareUrl(roomCode: string, baseUrl?: string): string {
   const base = (baseUrl ? sanitizeBaseUrl(baseUrl) : getPublicWebUrl()).replace(/\/+$/, '');
-  const formatted = formatRoomCode(roomCode);
-  return `${base}/?code=${encodeURIComponent(formatted)}`;
+  const digits = normalizeRoomCode(roomCode);
+  return `${base}/?code=${encodeURIComponent(digits)}`;
 }
 
 export function formatBytes(bytes: number): string {

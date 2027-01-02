@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Peer, { type DataConnection } from 'peerjs';
 import QRCode from 'qrcode';
 import {
+  ArrowLeft,
   Check,
+  Copy,
   File as FileIcon,
   FileArchive,
   FileAudio,
@@ -12,6 +14,7 @@ import {
   FileVideo,
   Pause,
   Play,
+  RefreshCw,
   Send,
   Share2,
   ShieldCheck,
@@ -19,10 +22,12 @@ import {
   X,
 } from 'lucide-react';
 import { shareTextOrUrl } from '../lib/fileWriter';
+import type { Strings } from '../lib/i18n';
 import {
   buildShareUrl,
   formatBytes,
   formatDuration,
+  formatRoomCode,
   generateRoomCode,
   getPeerOptions,
   isNativeApp,
@@ -54,9 +59,9 @@ interface QueuedFile {
 }
 
 interface SendPanelProps {
-  active: boolean;
+  t: Strings;
   publicUrl: string;
-  onStatusChange: (status: TransferStatus) => void;
+  onBack: () => void;
 }
 
 function renderFileIcon(file: File) {
@@ -84,12 +89,12 @@ function renderFileIcon(file: File) {
   return <FileIcon className="h-4 w-4 shrink-0 text-[#78716C]" />;
 }
 
-export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps) {
+export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   const native = isNativeApp();
 
   const [roomCode, setRoomCode] = useState<string>(() => generateRoomCode());
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+  const [copiedTarget, setCopiedTarget] = useState<'code' | 'link' | null>(null);
 
   const [queue, setQueue] = useState<QueuedFile[]>([]);
   const [status, setStatus] = useState<TransferStatus>('waiting');
@@ -106,7 +111,6 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
   const peerRef = useRef<Peer | null>(null);
   const connRef = useRef<DataConnection | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const peerInitializedRef = useRef<boolean>(false);
   const wakeLockRef = useRef(createWakeLockController());
 
   const queueRef = useRef<QueuedFile[]>([]);
@@ -124,22 +128,17 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
   const pausedRef = useRef<boolean>(false);
   const transferringRef = useRef<boolean>(false);
   const sendingFileLoopRef = useRef<boolean>(false);
+  const tRef = useRef(t);
+  tRef.current = t;
 
+  const formattedCode = formatRoomCode(roomCode);
   const shareUrl = buildShareUrl(roomCode, native ? publicUrl : undefined);
-
-  const updateStatus = useCallback(
-    (next: TransferStatus) => {
-      setStatus(next);
-      onStatusChange(next);
-    },
-    [onStatusChange]
-  );
 
   useEffect(() => {
     queueRef.current = queue;
   }, [queue]);
 
-  // Generate QR code whenever room code or public URL changes
+  // Generate QR code immediately whenever room code or public URL changes
   useEffect(() => {
     let cancelled = false;
     QRCode.toDataURL(shareUrl, {
@@ -222,7 +221,7 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
       verifiedBlocksRef.current = 0;
       compressedMapRef.current.clear();
 
-      updateStatus('transferring');
+      setStatus('transferring');
       void wakeLockRef.current.acquire();
 
       const queueMeta: QueueMetaMessage = {
@@ -235,7 +234,7 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
 
       await sendFileStartForIndex(conn, 0);
     },
-    [sendFileStartForIndex, updateStatus]
+    [sendFileStartForIndex]
   );
 
   const streamSingleFileFromChunk = useCallback(
@@ -252,7 +251,6 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
 
       sendingFileLoopRef.current = true;
       try {
-        // Compute exact full-file SHA-256 incrementally (including already-verified blocks on resume)
         const hasher = createSha256Hasher();
         if (safeStart > 0) {
           for (let i = 0; i < safeStart; i++) {
@@ -352,14 +350,11 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
     [waitWhilePaused]
   );
 
-  // Manage PeerJS host room
+  // Immediately initialize PeerJS sender room on mount
   useEffect(() => {
-    if (!active && !peerInitializedRef.current) return;
-    peerInitializedRef.current = true;
-
     let disposed = false;
     setNotice(null);
-    updateStatus('waiting');
+    setStatus('waiting');
 
     const peer = new Peer(roomCodeToPeerId(roomCode), getPeerOptions());
     peerRef.current = peer;
@@ -367,7 +362,7 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
     peer.on('open', () => {
       if (disposed) return;
       if (!connRef.current?.open) {
-        updateStatus('waiting');
+        setStatus('waiting');
       }
     });
 
@@ -389,17 +384,17 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
       connRef.current = conn;
       abortedRef.current = false;
       setNotice(null);
-      updateStatus('connecting');
+      setStatus('connecting');
 
       conn.on('open', () => {
         if (disposed || connRef.current !== conn) return;
-        updateStatus('connected');
+        setStatus('connected');
         if (queueRef.current.length > 0 && !transferringRef.current) {
           void beginQueueHandshake(conn);
         } else if (queueRef.current.length > 0 && transferringRef.current) {
           pausedRef.current = false;
           setIsPaused(false);
-          updateStatus('transferring');
+          setStatus('transferring');
           void wakeLockRef.current.acquire();
           void sendFileStartForIndex(conn, currentFileIndexRef.current);
         }
@@ -414,9 +409,9 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
           transferringRef.current = false;
           setIsPaused(false);
           setProgress(null);
-          setNotice(raw.reason || 'Cancelled by receiver');
+          setNotice(raw.reason || tRef.current.cancelledByReceiver);
           void wakeLockRef.current.release();
-          updateStatus('cancelled');
+          setStatus('cancelled');
           try {
             conn.close();
           } catch {
@@ -431,9 +426,7 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
             return;
           }
           verifiedBlocksRef.current = raw.verifiedBlocks;
-          setProgress((prev) =>
-            prev ? { ...prev, verifiedBlocks: raw.verifiedBlocks } : prev
-          );
+          setProgress((prev) => (prev ? { ...prev, verifiedBlocks: raw.verifiedBlocks } : prev));
           return;
         }
 
@@ -469,7 +462,7 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
                 bytes: totalBytesRef.current,
                 savedBytes: Math.max(0, rawBytesSentRef.current - wireBytesSentRef.current),
               });
-              updateStatus('completed');
+              setStatus('completed');
             }
           }
         }
@@ -481,10 +474,10 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
         void wakeLockRef.current.release();
         if (transferringRef.current && !abortedRef.current) {
           abortedRef.current = true;
-          updateStatus('paused');
-          setNotice('Connection interrupted — waiting for receiver to resume.');
+          setStatus('paused');
+          setNotice(tRef.current.connInterruptedWait);
         } else if (!abortedRef.current) {
-          updateStatus('waiting');
+          setStatus('waiting');
         }
       });
 
@@ -493,11 +486,11 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
         abortedRef.current = true;
         void wakeLockRef.current.release();
         if (transferringRef.current) {
-          updateStatus('paused');
-          setNotice('Connection interrupted — waiting for receiver to resume.');
+          setStatus('paused');
+          setNotice(tRef.current.connInterruptedWait);
         } else {
-          updateStatus('error');
-          setNotice('Direct connection failed.');
+          setStatus('error');
+          setNotice(tRef.current.connFailed);
         }
       });
     });
@@ -505,11 +498,12 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
     peer.on('error', (err: { type?: string; message?: string }) => {
       if (disposed) return;
       if (err.type === 'unavailable-id') {
+        // Silently regenerate a fresh random 6-digit code and retry
         setRoomCode(generateRoomCode());
         return;
       }
-      setNotice(err.message || 'Signaling error. Try again.');
-      updateStatus('error');
+      setNotice(err.message || tRef.current.signalingError);
+      setStatus('error');
     });
 
     return () => {
@@ -527,14 +521,7 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
       peer.destroy();
       peerRef.current = null;
     };
-  }, [
-    active,
-    beginQueueHandshake,
-    roomCode,
-    sendFileStartForIndex,
-    streamSingleFileFromChunk,
-    updateStatus,
-  ]);
+  }, [beginQueueHandshake, roomCode, sendFileStartForIndex, streamSingleFileFromChunk]);
 
   const handleAddFiles = useCallback((fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -555,6 +542,12 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
     setQueue((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
+  const handleRegenerateCode = useCallback(() => {
+    if (transferringRef.current) return;
+    setNotice(null);
+    setRoomCode(generateRoomCode());
+  }, []);
+
   const handleTogglePause = useCallback(() => {
     const conn = connRef.current;
     if (!pausedRef.current) {
@@ -562,11 +555,10 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
       setIsPaused(true);
       safeSend(conn, { type: 'PAUSE' });
       void wakeLockRef.current.release();
-      updateStatus('paused');
+      setStatus('paused');
     } else {
       pausedRef.current = false;
       setIsPaused(false);
-      // Reset speed baseline so resumed throughput/ETA is accurate
       startedAtRef.current = Date.now();
       setProgress((prev) => {
         if (prev) startQueueBytesRef.current = prev.queueBytesDone;
@@ -574,9 +566,9 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
       });
       safeSend(conn, { type: 'RESUME' });
       void wakeLockRef.current.acquire();
-      updateStatus('transferring');
+      setStatus('transferring');
     }
-  }, [updateStatus]);
+  }, []);
 
   const handleCancelSending = useCallback(() => {
     abortedRef.current = true;
@@ -586,7 +578,7 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
     void wakeLockRef.current.release();
     const conn = connRef.current;
     if (conn && conn.open) {
-      safeSend(conn, { type: 'CANCEL', reason: 'Cancelled by sender' });
+      safeSend(conn, { type: 'CANCEL', reason: t.cancelledBySender });
       try {
         conn.close();
       } catch {
@@ -596,29 +588,26 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
     connRef.current = null;
     setProgress(null);
     setDoneSummary(null);
-    setNotice('Transfer cancelled');
-    updateStatus('cancelled');
-  }, [updateStatus]);
+    setNotice(t.transferCancelled);
+    setStatus('cancelled');
+  }, [t.cancelledBySender, t.transferCancelled]);
 
-  const handleStartManualSend = useCallback(() => {
-    if (isConnectionOpen(connRef.current) && queueRef.current.length > 0) {
-      void beginQueueHandshake(connRef.current);
+  const handleBackClick = useCallback(() => {
+    const active = status === 'transferring' || status === 'paused' || status === 'connecting';
+    if (active) {
+      const ok = window.confirm(t.confirmCancelBack);
+      if (!ok) return;
+      handleCancelSending();
     }
-  }, [beginQueueHandshake]);
+    onBack();
+  }, [handleCancelSending, onBack, status, t.confirmCancelBack]);
 
-  const handleCopyOrShareLink = useCallback(async () => {
-    const shared = await shareTextOrUrl(
-      'DocBeam Transfer',
-      `Receive my files directly with code ${roomCode}`,
-      shareUrl
-    );
-    if (shared) return;
-
+  const handleCopyText = useCallback(async (text: string, target: 'code' | 'link') => {
     try {
-      await navigator.clipboard.writeText(shareUrl);
+      await navigator.clipboard.writeText(text);
     } catch {
       const area = document.createElement('textarea');
-      area.value = shareUrl;
+      area.value = text;
       area.style.position = 'fixed';
       area.style.opacity = '0';
       document.body.appendChild(area);
@@ -626,311 +615,402 @@ export function SendPanel({ active, publicUrl, onStatusChange }: SendPanelProps)
       document.execCommand('copy');
       document.body.removeChild(area);
     }
-    setCopiedLink(true);
-    window.setTimeout(() => setCopiedLink(false), 1800);
-  }, [roomCode, shareUrl]);
+    setCopiedTarget(target);
+    window.setTimeout(() => setCopiedTarget(null), 1800);
+  }, []);
+
+  const handleShareLink = useCallback(async () => {
+    const shared = await shareTextOrUrl(
+      'DocBeam',
+      `${t.sixDigitCode}: ${formattedCode}`,
+      shareUrl
+    );
+    if (!shared) {
+      await handleCopyText(shareUrl, 'link');
+    }
+  }, [formattedCode, handleCopyText, shareUrl, t.sixDigitCode]);
+
+  const handleStartManualSend = useCallback(() => {
+    if (isConnectionOpen(connRef.current) && queueRef.current.length > 0) {
+      void beginQueueHandshake(connRef.current);
+    }
+  }, [beginQueueHandshake]);
+
+  const statusPill: Record<TransferStatus, { label: string; dot: string; style: string }> = {
+    idle: { label: t.statusWaitingReceiver, dot: 'bg-[#D97706]', style: 'bg-[#FEF3C7]/70 text-[#92400E]' },
+    waiting: { label: t.statusWaitingReceiver, dot: 'bg-[#D97706]', style: 'bg-[#FEF3C7]/70 text-[#92400E]' },
+    connecting: { label: t.statusConnecting, dot: 'bg-[#D97706] animate-pulse', style: 'bg-[#FEF3C7] text-[#92400E]' },
+    connected: { label: t.statusConnected, dot: 'bg-[#15803D]', style: 'bg-[#F0FDF4] text-[#15803D]' },
+    transferring: { label: t.statusSending, dot: 'bg-[#B45309] animate-pulse', style: 'bg-[#FEF3C7] text-[#92400E]' },
+    paused: { label: t.statusPaused, dot: 'bg-[#D97706]', style: 'bg-[#FEF3C7]/80 text-[#92400E]' },
+    completed: { label: t.statusComplete, dot: 'bg-[#15803D]', style: 'bg-[#F0FDF4] text-[#15803D]' },
+    cancelled: { label: t.statusCancelled, dot: 'bg-[#78716C]', style: 'bg-[#EFECE6] text-[#57534E]' },
+    error: { label: t.statusOffline, dot: 'bg-[#DC2626]', style: 'bg-[#FEF2F2] text-[#DC2626]' },
+  };
+  const pill = statusPill[status];
 
   const totalQueueBytes = queue.reduce((sum, item) => sum + item.file.size, 0);
   const isActivelyTransferring =
     status === 'transferring' || status === 'connecting' || status === 'paused';
+  const receiverConnected = status === 'connected' && isConnectionOpen(connRef.current);
 
   return (
-    <div className="space-y-4">
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          handleAddFiles(e.target.files);
-          e.target.value = '';
-        }}
-      />
-
-      {/* Focused Active Transfer View — hides file picker & QR clutter */}
-      {isActivelyTransferring ? (
-        <div className="space-y-3">
-          <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <span className="truncate text-sm font-semibold text-[#1C1917]">
-                {progress
-                  ? `File ${progress.fileIndex + 1} of ${progress.totalFiles} • ${progress.fileName}`
-                  : status === 'connecting'
-                    ? 'Connecting to receiver…'
-                    : 'Waiting to resume…'}
-              </span>
-              {progress && (
-                <span className="font-mono-tabular shrink-0 text-sm font-bold text-[#B45309]">
-                  {Math.round(progress.queuePercent)}%
-                </span>
-              )}
-            </div>
-
-            {progress && (
-              <>
-                {/* Current file progress */}
-                <div className="mt-3 space-y-1">
-                  <div className="flex items-center justify-between text-[11px] text-[#78716C]">
-                    <span>Current file</span>
-                    <span className="font-mono-tabular">
-                      {Math.round(progress.filePercent)}%
-                    </span>
-                  </div>
-                  <div className="h-2 overflow-hidden rounded-full bg-[#ECE7DE]">
-                    <div
-                      className="h-full rounded-full bg-[#B45309] transition-all duration-150"
-                      style={{ width: `${progress.filePercent}%` }}
-                    />
-                  </div>
-                </div>
-
-                {/* Overall queue progress when sending multiple files */}
-                {progress.totalFiles > 1 && (
-                  <div className="mt-2.5 space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-[#78716C]">
-                      <span>Overall queue</span>
-                      <span className="font-mono-tabular">
-                        {formatBytes(progress.queueBytesDone)} / {formatBytes(progress.queueTotalBytes)}
-                      </span>
-                    </div>
-                    <div className="h-1.5 overflow-hidden rounded-full bg-[#ECE7DE]">
-                      <div
-                        className="h-full rounded-full bg-[#1C1917]/75 transition-all duration-150"
-                        style={{ width: `${progress.queuePercent}%` }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                <div className="mt-3.5 grid grid-cols-3 gap-2 text-center">
-                  <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
-                    <div className="text-[10px] font-medium text-[#78716C] uppercase">Speed</div>
-                    <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
-                      {isPaused
-                        ? 'Paused'
-                        : progress.speedBps > 0
-                          ? `${(progress.speedBps / (1024 * 1024)).toFixed(2)} MB/s`
-                          : '—'}
-                    </div>
-                  </div>
-                  <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
-                    <div className="text-[10px] font-medium text-[#78716C] uppercase">Blocks</div>
-                    <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
-                      {progress.verifiedBlocks}/{progress.totalBlocks}
-                    </div>
-                  </div>
-                  <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
-                    <div className="text-[10px] font-medium text-[#78716C] uppercase">ETA</div>
-                    <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
-                      {status === 'paused' ? 'Paused' : formatDuration(progress.etaSec)}
-                    </div>
-                  </div>
-                </div>
-
-                {progress.compressed && progress.wireSavedPercent > 0 && (
-                  <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[#F0FDF4] px-2.5 py-1 text-[11px] font-semibold text-[#15803D]">
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Auto-lossless · −{progress.wireSavedPercent}% data
-                  </div>
-                )}
-              </>
-            )}
-
-            {notice && <p className="mt-3 text-xs text-[#78716C]">{notice}</p>}
-          </section>
-
-          {/* Side-by-side Pause/Resume + Cancel Sending */}
-          <div className="grid grid-cols-2 gap-2.5">
+    <div className="min-h-dvh bg-[#F7F5F0] text-[#1C1917]">
+      <div className="pt-safe pb-safe mx-auto w-full max-w-md px-4">
+        {/* Dedicated Sender Top Bar */}
+        <header className="mb-4 flex items-center justify-between gap-2 pt-1">
+          <div className="flex min-w-0 items-center gap-1.5">
             <button
               type="button"
-              disabled={status === 'connecting' || !connRef.current?.open}
-              onClick={handleTogglePause}
-              className="flex min-h-12 items-center justify-center gap-2 rounded-xl border border-[#E5E0D8] bg-white px-4 text-sm font-semibold text-[#1C1917] transition active:bg-[#F3EFE8] disabled:opacity-45"
+              onClick={handleBackClick}
+              aria-label={t.back}
+              className="flex min-h-11 items-center gap-1 rounded-xl pr-2 pl-1 text-sm font-semibold text-[#57534E] transition active:bg-[#E5E0D8]/70 active:text-[#1C1917]"
             >
-              {isPaused ? (
-                <>
-                  <Play className="h-4 w-4 text-[#B45309]" />
-                  Resume
-                </>
-              ) : (
-                <>
-                  <Pause className="h-4 w-4 text-[#B45309]" />
-                  Pause
-                </>
-              )}
+              <ArrowLeft className="h-5 w-5" />
+              <span className="hidden sm:inline">{t.back}</span>
             </button>
-
-            <button
-              type="button"
-              onClick={handleCancelSending}
-              className="flex min-h-12 items-center justify-center gap-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 text-sm font-semibold text-[#DC2626] transition active:bg-[#FEE2E2]"
-            >
-              <X className="h-4 w-4" />
-              Cancel Sending
-            </button>
+            <h1 className="text-lg font-bold tracking-tight text-[#1C1917]">{t.sendTitle}</h1>
           </div>
-        </div>
-      ) : (
-        <>
-          {/* File Selection / Queue Card */}
-          <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-            {queue.length === 0 ? (
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setIsDragging(true);
-                }}
-                onDragLeave={() => setIsDragging(false)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setIsDragging(false);
-                  handleAddFiles(e.dataTransfer.files);
-                }}
-                className={`flex min-h-36 w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-9 text-center transition ${
-                  isDragging
-                    ? 'border-[#B45309] bg-[#FEF3C7]/35'
-                    : 'border-[#D6D0C5] bg-[#FAF9F6] active:bg-[#F3EFE8]'
-                }`}
-              >
-                <div className="mb-2.5 flex h-12 w-12 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
-                  <FilePlus2 className="h-6 w-6" />
-                </div>
-                <span className="text-sm font-semibold text-[#1C1917]">
-                  Documents, PDF, DOCX, or any files
-                </span>
-                <span className="mt-1 text-xs text-[#78716C]">
-                  Tap to choose one or more files
-                </span>
-              </button>
-            ) : (
-              <div className="space-y-3">
-                <div className="max-h-56 divide-y divide-[#F0ECE4] overflow-y-auto rounded-xl border border-[#E5E0D8]">
-                  {queue.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex min-h-11 items-center gap-2.5 bg-[#FAF9F6] px-3 py-2"
-                    >
-                      {renderFileIcon(item.file)}
-                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-[#1C1917]">
-                        {item.file.name}
-                      </span>
-                      <span className="font-mono-tabular shrink-0 text-[11px] text-[#78716C]">
-                        {formatBytes(item.file.size)}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label={`Remove ${item.file.name}`}
-                        onClick={() => handleRemoveFile(item.id)}
-                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#78716C] active:bg-[#E5E0D8] active:text-[#1C1917]"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    </div>
-                  ))}
+
+          <span
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold ${pill.style}`}
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${pill.dot}`} />
+            {pill.label}
+          </span>
+        </header>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            handleAddFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+
+        <main className="space-y-4">
+          {/* Active Transfer View */}
+          {isActivelyTransferring ? (
+            <div className="space-y-3">
+              <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="truncate text-sm font-semibold text-[#1C1917]">
+                    {progress
+                      ? `${progress.fileIndex + 1} / ${progress.totalFiles} • ${progress.fileName}`
+                      : status === 'connecting'
+                        ? t.connectingReceiver
+                        : t.waitingResume}
+                  </span>
+                  {progress && (
+                    <span className="font-mono-tabular shrink-0 text-sm font-bold text-[#B45309]">
+                      {Math.round(progress.queuePercent)}%
+                    </span>
+                  )}
                 </div>
 
-                <div className="flex items-center justify-between gap-2">
-                  <div className="font-mono-tabular text-xs font-medium text-[#78716C]">
-                    {queue.length} file{queue.length === 1 ? '' : 's'} • {formatBytes(totalQueueBytes)}
+                {progress && (
+                  <>
+                    <div className="mt-3 space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-[#78716C]">
+                        <span>{t.currentFile}</span>
+                        <span className="font-mono-tabular">{Math.round(progress.filePercent)}%</span>
+                      </div>
+                      <div className="h-2 overflow-hidden rounded-full bg-[#ECE7DE]">
+                        <div
+                          className="h-full rounded-full bg-[#B45309] transition-all duration-150"
+                          style={{ width: `${progress.filePercent}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    {progress.totalFiles > 1 && (
+                      <div className="mt-2.5 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-[#78716C]">
+                          <span>{t.overallQueue}</span>
+                          <span className="font-mono-tabular">
+                            {formatBytes(progress.queueBytesDone)} /{' '}
+                            {formatBytes(progress.queueTotalBytes)}
+                          </span>
+                        </div>
+                        <div className="h-1.5 overflow-hidden rounded-full bg-[#ECE7DE]">
+                          <div
+                            className="h-full rounded-full bg-[#1C1917]/75 transition-all duration-150"
+                            style={{ width: `${progress.queuePercent}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="mt-3.5 grid grid-cols-3 gap-2 text-center">
+                      <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
+                        <div className="text-[10px] font-medium text-[#78716C] uppercase">
+                          {t.speedLabel}
+                        </div>
+                        <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
+                          {isPaused
+                            ? t.statusPaused
+                            : progress.speedBps > 0
+                              ? `${(progress.speedBps / (1024 * 1024)).toFixed(2)} MB/s`
+                              : '—'}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
+                        <div className="text-[10px] font-medium text-[#78716C] uppercase">
+                          {t.blocksLabel}
+                        </div>
+                        <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
+                          {progress.verifiedBlocks}/{progress.totalBlocks}
+                        </div>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF9F6] px-2 py-2.5">
+                        <div className="text-[10px] font-medium text-[#78716C] uppercase">
+                          {t.etaLabel}
+                        </div>
+                        <div className="font-mono-tabular mt-0.5 text-xs font-semibold text-[#1C1917]">
+                          {status === 'paused' ? t.statusPaused : formatDuration(progress.etaSec)}
+                        </div>
+                      </div>
+                    </div>
+
+                    {progress.compressed && progress.wireSavedPercent > 0 && (
+                      <div className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[#F0FDF4] px-2.5 py-1 text-[11px] font-semibold text-[#15803D]">
+                        <Sparkles className="h-3.5 w-3.5" />
+                        {t.autoLosslessBadge} · −{progress.wireSavedPercent}%
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {notice && <p className="mt-3 text-xs text-[#78716C]">{notice}</p>}
+              </section>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={status === 'connecting' || !connRef.current?.open}
+                  onClick={handleTogglePause}
+                  className="flex min-h-12 items-center justify-center gap-2 rounded-xl border border-[#E5E0D8] bg-white px-4 text-sm font-semibold text-[#1C1917] transition active:bg-[#F3EFE8] disabled:opacity-45"
+                >
+                  {isPaused ? (
+                    <>
+                      <Play className="h-4 w-4 text-[#B45309]" />
+                      {t.resume}
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="h-4 w-4 text-[#B45309]" />
+                      {t.pause}
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleCancelSending}
+                  className="flex min-h-12 items-center justify-center gap-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 text-sm font-semibold text-[#DC2626] transition active:bg-[#FEE2E2]"
+                >
+                  <X className="h-4 w-4" />
+                  {t.cancelSending}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Receiver Connected Banner when no files selected yet */}
+              {receiverConnected && queue.length === 0 && (
+                <div className="flex items-center gap-2 rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-3 text-xs font-semibold text-[#15803D]">
+                  <ShieldCheck className="h-4 w-4 shrink-0" />
+                  {t.receiverConnectedBanner}
+                </div>
+              )}
+
+              {/* INSTANT PAIRING CARD — visible immediately on opening Send page */}
+              <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 text-center shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+                <div className="mx-auto mb-3.5 flex h-44 w-44 items-center justify-center overflow-hidden rounded-xl border border-[#E5E0D8] bg-white p-2">
+                  {qrDataUrl ? (
+                    <img
+                      src={qrDataUrl}
+                      alt={`QR ${formattedCode}`}
+                      className="h-full w-full object-contain"
+                    />
+                  ) : (
+                    <span className="text-xs text-[#78716C]">QR…</span>
+                  )}
+                </div>
+
+                <div className="text-[11px] font-medium tracking-wider text-[#78716C] uppercase">
+                  {t.sixDigitCode}
+                </div>
+
+                <div className="mt-1 flex items-center justify-center gap-2">
+                  <div className="font-mono-tabular text-3xl font-bold tracking-[0.12em] text-[#1C1917]">
+                    {formattedCode}
                   </div>
+                  <button
+                    type="button"
+                    aria-label={t.newCodeAria}
+                    onClick={handleRegenerateCode}
+                    className="flex h-9 w-9 items-center justify-center rounded-lg text-[#78716C] transition active:bg-[#EFEBE3] active:text-[#1C1917]"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="mt-4 grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText(roomCode, 'code')}
+                    className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-3 text-xs font-semibold text-[#1C1917] transition active:bg-[#EFEBE3]"
+                  >
+                    {copiedTarget === 'code' ? (
+                      <>
+                        <Check className="h-4 w-4 text-[#15803D]" />
+                        {t.copied}
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-4 w-4 text-[#78716C]" />
+                        {t.copyCode}
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleShareLink()}
+                    className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl bg-[#B45309] px-3 text-xs font-semibold text-white transition active:bg-[#92400E]"
+                  >
+                    {copiedTarget === 'link' ? (
+                      <>
+                        <Check className="h-4 w-4" />
+                        {t.linkCopied}
+                      </>
+                    ) : (
+                      <>
+                        <Share2 className="h-4 w-4" />
+                        {t.shareLink}
+                      </>
+                    )}
+                  </button>
+                </div>
+              </section>
+
+              {/* Flexible Multi-File Selector (before OR after pairing) */}
+              <section className="rounded-2xl border border-[#E5E0D8] bg-white p-4 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+                {queue.length === 0 ? (
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex min-h-10 items-center gap-1 rounded-lg border border-[#E5E0D8] bg-[#FAF9F6] px-3 text-xs font-semibold text-[#1C1917] active:bg-[#EFEBE3]"
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDragging(true);
+                    }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setIsDragging(false);
+                      handleAddFiles(e.dataTransfer.files);
+                    }}
+                    className={`flex min-h-28 w-full flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-6 text-center transition ${
+                      isDragging
+                        ? 'border-[#B45309] bg-[#FEF3C7]/35'
+                        : 'border-[#D6D0C5] bg-[#FAF9F6] active:bg-[#F3EFE8]'
+                    }`}
                   >
-                    + Add files
+                    <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
+                      <FilePlus2 className="h-5 w-5" />
+                    </div>
+                    <span className="text-sm font-semibold text-[#1C1917]">{t.pickFilesTitle}</span>
+                    <span className="mt-0.5 text-xs text-[#78716C]">{t.pickFilesHint}</span>
                   </button>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="max-h-52 divide-y divide-[#F0ECE4] overflow-y-auto rounded-xl border border-[#E5E0D8]">
+                      {queue.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex min-h-11 items-center gap-2.5 bg-[#FAF9F6] px-3 py-2"
+                        >
+                          {renderFileIcon(item.file)}
+                          <span className="min-w-0 flex-1 truncate text-xs font-medium text-[#1C1917]">
+                            {item.file.name}
+                          </span>
+                          <span className="font-mono-tabular shrink-0 text-[11px] text-[#78716C]">
+                            {formatBytes(item.file.size)}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${item.file.name}`}
+                            onClick={() => handleRemoveFile(item.id)}
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#78716C] active:bg-[#E5E0D8] active:text-[#1C1917]"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-mono-tabular text-xs font-medium text-[#78716C]">
+                        {queue.length} {queue.length === 1 ? t.fileSingular : t.filePlural} •{' '}
+                        {formatBytes(totalQueueBytes)}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="inline-flex min-h-10 items-center rounded-lg border border-[#E5E0D8] bg-[#FAF9F6] px-3 text-xs font-semibold text-[#1C1917] active:bg-[#EFEBE3]"
+                      >
+                        {t.addFiles}
+                      </button>
+                    </div>
+
+                    <p className="flex items-center gap-1.5 text-[11px] text-[#78716C]">
+                      <ShieldCheck className="h-3.5 w-3.5 text-[#15803D]" />
+                      {t.intactNote}
+                    </p>
+
+                    {receiverConnected && (
+                      <button
+                        type="button"
+                        onClick={handleStartManualSend}
+                        className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white active:bg-[#92400E]"
+                      >
+                        <Send className="h-4 w-4" />
+                        {doneSummary ? t.sendAgainBtn : t.sendFilesBtn}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </section>
+
+              {doneSummary && (
+                <div className="flex items-center justify-between rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 text-xs text-[#15803D]">
+                  <span className="inline-flex items-center gap-1.5 font-semibold">
+                    <ShieldCheck className="h-4 w-4" />
+                    {t.sentSummary} {doneSummary.files}{' '}
+                    {doneSummary.files === 1 ? t.fileSingular : t.filePlural} •{' '}
+                    {formatBytes(doneSummary.bytes)}
+                  </span>
+                  {doneSummary.savedBytes > 1024 && (
+                    <span className="font-mono-tabular text-[11px]">
+                      −{formatBytes(doneSummary.savedBytes)} {t.packedLabel}
+                    </span>
+                  )}
                 </div>
-
-                <p className="flex items-center gap-1.5 text-[11px] text-[#78716C]">
-                  <ShieldCheck className="h-3.5 w-3.5 text-[#15803D]" />
-                  100% intact • Direct P2P
-                </p>
-
-                {isConnectionOpen(connRef.current) && (
-                  <button
-                    type="button"
-                    onClick={handleStartManualSend}
-                    className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white active:bg-[#92400E]"
-                  >
-                    <Send className="h-4 w-4" />
-                    {doneSummary
-                      ? 'Send Again'
-                      : `Send ${queue.length} File${queue.length === 1 ? '' : 's'}`}
-                  </button>
-                )}
-              </div>
-            )}
-          </section>
-
-          {/* Completed Summary */}
-          {doneSummary && (
-            <div className="flex items-center justify-between rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3.5 py-2.5 text-xs text-[#15803D]">
-              <span className="inline-flex items-center gap-1.5 font-semibold">
-                <ShieldCheck className="h-4 w-4" />
-                Sent {doneSummary.files} file{doneSummary.files === 1 ? '' : 's'} •{' '}
-                {formatBytes(doneSummary.bytes)}
-              </span>
-              {doneSummary.savedBytes > 1024 && (
-                <span className="font-mono-tabular text-[11px]">
-                  −{formatBytes(doneSummary.savedBytes)} packed
-                </span>
               )}
-            </div>
+
+              {notice && (
+                <div className="rounded-xl border border-[#E5E0D8] bg-white px-3.5 py-2.5 text-center text-xs font-medium text-[#57534E]">
+                  {notice}
+                </div>
+              )}
+            </>
           )}
-
-          {/* Neutral Cancel / Status Notice */}
-          {notice && (
-            <div className="rounded-xl border border-[#E5E0D8] bg-white px-3.5 py-2.5 text-center text-xs font-medium text-[#57534E]">
-              {notice}
-            </div>
-          )}
-
-          {/* Pairing Card (shown once files are picked) */}
-          {queue.length > 0 && (
-            <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 text-center shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-              <div className="text-[11px] font-medium tracking-wider text-[#78716C] uppercase">
-                Room Code
-              </div>
-              <div className="font-mono-tabular mt-1 text-3xl font-bold tracking-[0.16em] text-[#1C1917]">
-                {roomCode}
-              </div>
-
-              <div className="mx-auto my-4 flex h-44 w-44 items-center justify-center overflow-hidden rounded-xl border border-[#E5E0D8] bg-white p-2">
-                {qrDataUrl ? (
-                  <img
-                    src={qrDataUrl}
-                    alt={`QR code for ${roomCode}`}
-                    className="h-full w-full object-contain"
-                  />
-                ) : (
-                  <span className="text-xs text-[#78716C]">QR…</span>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => void handleCopyOrShareLink()}
-                className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white transition active:bg-[#92400E]"
-              >
-                {copiedLink ? (
-                  <>
-                    <Check className="h-4 w-4" />
-                    Link Copied
-                  </>
-                ) : (
-                  <>
-                    <Share2 className="h-4 w-4" />
-                    Copy / Share Link
-                  </>
-                )}
-              </button>
-            </section>
-          )}
-        </>
-      )}
+        </main>
+      </div>
     </div>
   );
 }
