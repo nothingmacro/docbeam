@@ -8,14 +8,17 @@ interface QrScannerProps {
   t: Strings;
   onDetected: (rawCode: string) => void;
   onClose: () => void;
+  mode?: 'room' | 'raw';
 }
 
-export function QrScanner({ t, onDetected, onClose }: QrScannerProps) {
+export function QrScanner({ t, onDetected, onClose, mode = 'room' }: QrScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const detectedRef = useRef<boolean>(false);
   const onDetectedRef = useRef(onDetected);
   onDetectedRef.current = onDetected;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [starting, setStarting] = useState<boolean>(true);
@@ -66,6 +69,12 @@ export function QrScanner({ t, onDetected, onClose }: QrScannerProps) {
               inversionAttempts: 'dontInvert',
             });
             if (decoded?.data) {
+              if (modeRef.current === 'raw') {
+                detectedRef.current = true;
+                stopTracks();
+                onDetectedRef.current(decoded.data);
+                return;
+              }
               const digits = normalizeRoomCode(decoded.data);
               if (digits.length === 6) {
                 detectedRef.current = true;

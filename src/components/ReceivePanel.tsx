@@ -9,8 +9,10 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  UserPlus,
   X,
 } from 'lucide-react';
+import type { SavedContact, UserProfile } from '../lib/contacts';
 import {
   cleanupOpfsFile,
   createFileWriter,
@@ -54,19 +56,30 @@ import { QrScanner } from './QrScanner';
 
 interface ReceivePanelProps {
   t: Strings;
+  profile: UserProfile;
+  contacts: SavedContact[];
   autoConnectCode?: string;
+  onSaveContact: (id: string, name: string) => void;
   onBack: () => void;
 }
 
 const CONNECT_TIMEOUT_MS = 12_000;
 
-export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelProps) {
+export function ReceivePanel({
+  t,
+  profile,
+  contacts,
+  autoConnectCode = '',
+  onSaveContact,
+  onBack,
+}: ReceivePanelProps) {
   const [codeInput, setCodeInput] = useState<string>(() =>
     autoConnectCode ? formatRoomCode(autoConnectCode) : ''
   );
   const [scannerOpen, setScannerOpen] = useState<boolean>(false);
   const [status, setStatus] = useState<TransferStatus>('idle');
   const [route, setRoute] = useState<ConnectionRoute>(null);
+  const [remotePeer, setRemotePeer] = useState<{ id: string; name: string } | null>(null);
   const [connectTimedOut, setConnectTimedOut] = useState<boolean>(false);
   const [senderPaused, setSenderPaused] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -106,8 +119,10 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
   const cancelledRef = useRef<boolean>(false);
   const autoReconnectCodeRef = useRef<string>('');
   const autoReconnectTimerRef = useRef<number>(0);
+  const profileRef = useRef<UserProfile>(profile);
   const tRef = useRef(t);
   tRef.current = t;
+  profileRef.current = profile;
 
   const clearTimers = useCallback(() => {
     if (connectTimeoutRef.current) {
@@ -338,6 +353,13 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
           setRoute(null);
           setStatus('connected');
           scheduleRouteDetection(session, peerId);
+
+          // Exchange DocBeam ID & name for optional "Save to Contacts"
+          void safeSendControl(session, peerId, {
+            type: 'PEER_INFO',
+            id: profileRef.current.id,
+            name: profileRef.current.name,
+          });
         });
 
         session.chunkAction.onMessage((rawBytes, ctx) => {
@@ -402,6 +424,13 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
             ctx.peerId !== connectedPeerIdRef.current ||
             !isControlMessage(raw)
           ) {
+            return;
+          }
+
+          if (raw.type === 'PEER_INFO') {
+            if (raw.id && raw.id !== profileRef.current.id) {
+              setRemotePeer({ id: raw.id, name: raw.name || raw.id });
+            }
             return;
           }
 
@@ -635,7 +664,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
     [discardActiveWriter, flushPendingBlock, teardownSession]
   );
 
-  // Auto-connect immediately when launched via ?code=XXXXXX deep link
+  // Auto-connect immediately when launched via ?code=XXXXXX deep link or Accepted ring
   useEffect(() => {
     if (autoConnectedRef.current) return;
     const digits = normalizeRoomCode(autoConnectCode);
@@ -733,6 +762,7 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
     teardownSession();
     void discardActiveWriter();
     setCompletedFiles([]);
+    setRemotePeer(null);
     setProgress(null);
     setCanResume(false);
     setNotice(null);
@@ -777,6 +807,8 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
     status === 'connected' ||
     status === 'transferring' ||
     status === 'paused';
+
+  const remoteIsSaved = remotePeer ? contacts.some((c) => c.id === remotePeer.id) : false;
 
   return (
     <div className="min-h-dvh bg-[#F7F5F0] text-[#1C1917]">
@@ -1112,6 +1144,17 @@ export function ReceivePanel({ t, autoConnectCode = '', onBack }: ReceivePanelPr
                   </div>
                 ))}
               </div>
+
+              {remotePeer && !remoteIsSaved && (
+                <button
+                  type="button"
+                  onClick={() => onSaveContact(remotePeer.id, remotePeer.name)}
+                  className="mt-3 flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-3 text-xs font-semibold text-[#15803D] transition active:bg-[#DCFCE7]"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  Save {remotePeer.name} {t.saveToContactsBtn}
+                </button>
+              )}
 
               <button
                 type="button"

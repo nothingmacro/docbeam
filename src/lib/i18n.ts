@@ -127,6 +127,43 @@ export interface Strings {
   autoPauseSlow: string;
   autoPausedSlowNotice: string;
   sendMoreFiles: string;
+  // Contacts & Direct Ringing
+  close: string;
+  yourNameLabel: string;
+  yourNameHint: string;
+  yourNamePlaceholder: string;
+  quickSendTitle: string;
+  addContactBtn: string;
+  showMyIdBtn: string;
+  contactsEmptyHint: string;
+  removeContactAria: string;
+  withStrangerTitle: string;
+  sendStrangerTitle: string;
+  sendStrangerDesc: string;
+  receiveStrangerTitle: string;
+  receiveStrangerDesc: string;
+  addContactTab: string;
+  myIdTab: string;
+  scanIdQr: string;
+  contactIdLabel: string;
+  contactNameLabel: string;
+  contactNamePlaceholder: string;
+  saveContactBtn: string;
+  invalidDocBeamId: string;
+  cannotAddSelf: string;
+  yourDocBeamId: string;
+  copyId: string;
+  shareMyId: string;
+  sendToPrefix: string;
+  ringingPrefix: string;
+  sendWakeLink: string;
+  declinedSuffix: string;
+  wantsToSend: string;
+  acceptBtn: string;
+  declineBtn: string;
+  saveToContactsBtn: string;
+  savedToContactsBadge: string;
+  cancelBtn: string;
 }
 
 const en: Strings = {
@@ -232,6 +269,42 @@ const en: Strings = {
   autoPauseSlow: 'Auto-pause if slow',
   autoPausedSlowNotice: 'Auto-paused — speed stayed under 250 KB/s.',
   sendMoreFiles: 'Send More Files',
+  close: 'Close',
+  yourNameLabel: 'Your Name',
+  yourNameHint: 'Shown when you ring saved contacts or share files.',
+  yourNamePlaceholder: 'e.g. Priya',
+  quickSendTitle: 'Quick Send to Contacts',
+  addContactBtn: '+ Add Contact',
+  showMyIdBtn: 'Show My ID',
+  contactsEmptyHint: 'Save frequent contacts for 1-tap sending without QR codes.',
+  removeContactAria: 'Remove contact',
+  withStrangerTitle: 'Send or Receive with Stranger',
+  sendStrangerTitle: 'Send',
+  sendStrangerDesc: 'QR / Code',
+  receiveStrangerTitle: 'Receive',
+  receiveStrangerDesc: 'Scan / Code',
+  addContactTab: 'Add Contact',
+  myIdTab: 'My ID',
+  scanIdQr: 'Scan Contact QR Code',
+  contactIdLabel: '8-Digit DocBeam ID',
+  contactNameLabel: 'Contact Name',
+  contactNamePlaceholder: 'e.g. Office PC',
+  saveContactBtn: 'Save Contact',
+  invalidDocBeamId: 'Enter a valid 8-digit DocBeam ID.',
+  cannotAddSelf: 'That is your own DocBeam ID.',
+  yourDocBeamId: 'Your Permanent ID',
+  copyId: 'Copy ID',
+  shareMyId: 'Share My ID',
+  sendToPrefix: 'Send to',
+  ringingPrefix: 'Ringing',
+  sendWakeLink: 'Send Wake Link',
+  declinedSuffix: 'declined the transfer.',
+  wantsToSend: 'wants to send',
+  acceptBtn: 'Accept',
+  declineBtn: 'Decline',
+  saveToContactsBtn: 'to Contacts',
+  savedToContactsBadge: 'Saved to Contacts',
+  cancelBtn: 'Cancel',
 };
 
 const hi: Strings = {
@@ -337,6 +410,42 @@ const hi: Strings = {
   autoPauseSlow: 'धीमा हो तो रोकें',
   autoPausedSlowNotice: 'अपने आप रुका — गति 250 KB/s से कम रही।',
   sendMoreFiles: 'और फ़ाइलें भेजें',
+  close: 'बंद करें',
+  yourNameLabel: 'आपका नाम',
+  yourNameHint: 'संपर्कों को रिंग करते या फ़ाइलें शेयर करते समय दिखेगा।',
+  yourNamePlaceholder: 'जैसे प्रिया',
+  quickSendTitle: 'संपर्कों को तुरंत भेजें',
+  addContactBtn: '+ संपर्क जोड़ें',
+  showMyIdBtn: 'मेरी ID दिखाएं',
+  contactsEmptyHint: 'बिना QR कोड 1-टैप भेजने के लिए संपर्क सहेजें।',
+  removeContactAria: 'संपर्क हटाएं',
+  withStrangerTitle: 'अजनबी के साथ भेजें या प्राप्त करें',
+  sendStrangerTitle: 'भेजें',
+  sendStrangerDesc: 'QR / कोड',
+  receiveStrangerTitle: 'प्राप्त करें',
+  receiveStrangerDesc: 'स्कैन / कोड',
+  addContactTab: 'संपर्क जोड़ें',
+  myIdTab: 'मेरी ID',
+  scanIdQr: 'संपर्क का QR स्कैन करें',
+  contactIdLabel: '8-अंकीय DocBeam ID',
+  contactNameLabel: 'संपर्क का नाम',
+  contactNamePlaceholder: 'जैसे ऑफ़िस PC',
+  saveContactBtn: 'संपर्क सहेजें',
+  invalidDocBeamId: 'सही 8-अंकीय DocBeam ID दर्ज करें।',
+  cannotAddSelf: 'यह आपकी अपनी DocBeam ID है।',
+  yourDocBeamId: 'आपकी स्थायी ID',
+  copyId: 'ID कॉपी करें',
+  shareMyId: 'मेरी ID शेयर करें',
+  sendToPrefix: 'भेजें:',
+  ringingPrefix: 'रिंग हो रही है',
+  sendWakeLink: 'वेक लिंक भेजें',
+  declinedSuffix: 'ने ट्रांसफ़र अस्वीकार कर दिया।',
+  wantsToSend: 'भेजना चाहते हैं',
+  acceptBtn: 'स्वीकार करें',
+  declineBtn: 'अस्वीकार करें',
+  saveToContactsBtn: 'संपर्कों में सहेजें',
+  savedToContactsBadge: 'संपर्कों में सहेजा गया',
+  cancelBtn: 'रद्द करें',
 };
 
 const mr: Strings = {
@@ -442,6 +551,42 @@ const mr: Strings = {
   autoPauseSlow: 'वेग कमी झाल्यास थांबवा',
   autoPausedSlowNotice: 'आपोआप थांबवले — वेग 250 KB/s पेक्षा कमी राहिला.',
   sendMoreFiles: 'आणखी फायली पाठवा',
+  close: 'बंद करा',
+  yourNameLabel: 'तुमचे नाव',
+  yourNameHint: 'संपर्कांना रिंग करताना किंवा फायली शेअर करताना दिसेल.',
+  yourNamePlaceholder: 'उदा. प्रिया',
+  quickSendTitle: 'संपर्कांना झटपट पाठवा',
+  addContactBtn: '+ संपर्क जोडा',
+  showMyIdBtn: 'माझा ID दाखवा',
+  contactsEmptyHint: 'QR कोडशिवाय 1-टॅप पाठवण्यासाठी संपर्क जतन करा.',
+  removeContactAria: 'संपर्क काढा',
+  withStrangerTitle: 'अनोळखी व्यक्तीसह पाठवा किंवा मिळवा',
+  sendStrangerTitle: 'पाठवा',
+  sendStrangerDesc: 'QR / कोड',
+  receiveStrangerTitle: 'मिळवा',
+  receiveStrangerDesc: 'स्कॅन / कोड',
+  addContactTab: 'संपर्क जोडा',
+  myIdTab: 'माझा ID',
+  scanIdQr: 'संपर्क QR स्कॅन करा',
+  contactIdLabel: '8-अंकी DocBeam ID',
+  contactNameLabel: 'संपर्काचे नाव',
+  contactNamePlaceholder: 'उदा. ऑफिस PC',
+  saveContactBtn: 'संपर्क जतन करा',
+  invalidDocBeamId: 'योग्य 8-अंकी DocBeam ID टाका.',
+  cannotAddSelf: 'हा तुमचा स्वतःचा DocBeam ID आहे.',
+  yourDocBeamId: 'तुमचा कायमचा ID',
+  copyId: 'ID कॉपी करा',
+  shareMyId: 'माझा ID शेअर करा',
+  sendToPrefix: 'पाठवा:',
+  ringingPrefix: 'रिंग होत आहे',
+  sendWakeLink: 'वेक लिंक पाठवा',
+  declinedSuffix: 'यांनी ट्रान्सफर नाकारले.',
+  wantsToSend: 'पाठवू इच्छितात',
+  acceptBtn: 'स्वीकारा',
+  declineBtn: 'नाकारा',
+  saveToContactsBtn: 'संपर्कांत जतन करा',
+  savedToContactsBadge: 'संपर्कांत जतन झाले',
+  cancelBtn: 'रद्द करा',
 };
 
 const bn: Strings = {
@@ -547,6 +692,42 @@ const bn: Strings = {
   autoPauseSlow: 'ধীর হলে বিরতি',
   autoPausedSlowNotice: 'স্বয়ংক্রিয় বিরতি — গতি 250 KB/s এর নিচে ছিল।',
   sendMoreFiles: 'আরও ফাইল পাঠান',
+  close: 'বন্ধ করুন',
+  yourNameLabel: 'আপনার নাম',
+  yourNameHint: 'পরিচিতদের রিং বা ফাইল শেয়ার করার সময় দেখাবে।',
+  yourNamePlaceholder: 'যেমন প্রিয়া',
+  quickSendTitle: 'পরিচিতদের দ্রুত পাঠান',
+  addContactBtn: '+ যোগাযোগ যোগ করুন',
+  showMyIdBtn: 'আমার ID দেখান',
+  contactsEmptyHint: 'QR কোড ছাড়াই ১-ট্যাপে পাঠাতে যোগাযোগ সংরক্ষণ করুন।',
+  removeContactAria: 'যোগাযোগ সরান',
+  withStrangerTitle: 'অপরিচিতের সাথে পাঠান বা গ্রহণ করুন',
+  sendStrangerTitle: 'পাঠান',
+  sendStrangerDesc: 'QR / কোড',
+  receiveStrangerTitle: 'গ্রহণ করুন',
+  receiveStrangerDesc: 'স্ক্যান / কোড',
+  addContactTab: 'যোগাযোগ যোগ',
+  myIdTab: 'আমার ID',
+  scanIdQr: 'পরিচিতির QR স্ক্যান করুন',
+  contactIdLabel: '8-সংখ্যার DocBeam ID',
+  contactNameLabel: 'নাম',
+  contactNamePlaceholder: 'যেমন অফিস PC',
+  saveContactBtn: 'যোগাযোগ সংরক্ষণ করুন',
+  invalidDocBeamId: 'সঠিক 8-সংখ্যার DocBeam ID লিখুন।',
+  cannotAddSelf: 'এটি আপনার নিজের DocBeam ID।',
+  yourDocBeamId: 'আপনার স্থায়ী ID',
+  copyId: 'ID কপি',
+  shareMyId: 'আমার ID শেয়ার',
+  sendToPrefix: 'পাঠান:',
+  ringingPrefix: 'রিং হচ্ছে',
+  sendWakeLink: 'ওয়েক লিংক পাঠান',
+  declinedSuffix: 'ট্রান্সফার প্রত্যাখ্যান করেছেন।',
+  wantsToSend: 'পাঠাতে চান',
+  acceptBtn: 'গ্রহণ করুন',
+  declineBtn: 'প্রত্যাখ্যান',
+  saveToContactsBtn: 'যোগাযোগে সংরক্ষণ',
+  savedToContactsBadge: 'যোগাযোগে সংরক্ষিত',
+  cancelBtn: 'বাতিল',
 };
 
 const ta: Strings = {
@@ -652,6 +833,42 @@ const ta: Strings = {
   autoPauseSlow: 'வேகம் குறைந்தால் நிறுத்து',
   autoPausedSlowNotice: 'தானாக நிறுத்தப்பட்டது — வேகம் 250 KB/s கீழ் இருந்தது.',
   sendMoreFiles: 'மேலும் கோப்புகள் அனுப்பு',
+  close: 'மூடு',
+  yourNameLabel: 'உங்கள் பெயர்',
+  yourNameHint: 'தொடர்புகளை அழைக்கும்போது அல்லது பகிரும்போது காட்டப்படும்.',
+  yourNamePlaceholder: 'எ.கா. பிரியா',
+  quickSendTitle: 'தொடர்புகளுக்கு உடனடி அனுப்பல்',
+  addContactBtn: '+ தொடர்பு சேர்',
+  showMyIdBtn: 'என் ID காட்டு',
+  contactsEmptyHint: 'QR இல்லாமல் 1-தட்டில் அனுப்ப தொடர்புகளைச் சேமிக்கவும்.',
+  removeContactAria: 'தொடர்பை நீக்கு',
+  withStrangerTitle: 'புதியவருடன் அனுப்பு அல்லது பெறு',
+  sendStrangerTitle: 'அனுப்பு',
+  sendStrangerDesc: 'QR / குறியீடு',
+  receiveStrangerTitle: 'பெறு',
+  receiveStrangerDesc: 'ஸ்கேன் / குறியீடு',
+  addContactTab: 'தொடர்பு சேர்',
+  myIdTab: 'என் ID',
+  scanIdQr: 'தொடர்பு QR ஸ்கேன் செய்',
+  contactIdLabel: '8-இலக்க DocBeam ID',
+  contactNameLabel: 'தொடர்பு பெயர்',
+  contactNamePlaceholder: 'எ.கா. அலுவலக PC',
+  saveContactBtn: 'தொடர்பைச் சேமி',
+  invalidDocBeamId: 'சரியான 8-இலக்க DocBeam ID உள்ளிடவும்.',
+  cannotAddSelf: 'இது உங்கள் சொந்த DocBeam ID.',
+  yourDocBeamId: 'உங்கள் நிரந்தர ID',
+  copyId: 'ID நகலெடு',
+  shareMyId: 'என் ID பகிர்',
+  sendToPrefix: 'அனுப்பு:',
+  ringingPrefix: 'அழைக்கிறது',
+  sendWakeLink: 'வேக் இணைப்பை அனுப்பு',
+  declinedSuffix: 'பரிமாற்றத்தை மறுத்தார்.',
+  wantsToSend: 'அனுப்ப விரும்புகிறார்',
+  acceptBtn: 'ஏற்றுக்கொள்',
+  declineBtn: 'மறு',
+  saveToContactsBtn: 'தொடர்புகளில் சேமி',
+  savedToContactsBadge: 'தொடர்புகளில் சேமிக்கப்பட்டது',
+  cancelBtn: 'ரத்து செய்',
 };
 
 const te: Strings = {
@@ -757,6 +974,42 @@ const te: Strings = {
   autoPauseSlow: 'నెమ్మదిస్తే ఆపు',
   autoPausedSlowNotice: 'ఆటో-ఆపు — వేగం 250 KB/s కంటే తక్కువగా ఉంది.',
   sendMoreFiles: 'మరిన్ని ఫైల్‌లను పంపండి',
+  close: 'మూసివేయి',
+  yourNameLabel: 'మీ పేరు',
+  yourNameHint: 'కాంటాక్ట్‌లకు రింగ్ చేసినప్పుడు లేదా ఫైల్‌లు పంపినప్పుడు కనిపిస్తుంది.',
+  yourNamePlaceholder: 'ఉదా. ప్రియ',
+  quickSendTitle: 'కాంటాక్ట్‌లకు తక్షణ పంపిణీ',
+  addContactBtn: '+ కాంటాక్ట్ జోడించు',
+  showMyIdBtn: 'నా ID చూపించు',
+  contactsEmptyHint: 'QR కోడ్ లేకుండా 1-ట్యాప్ పంపడానికి కాంటాక్ట్‌లను సేవ్ చేయండి.',
+  removeContactAria: 'కాంటాక్ట్ తొలగించు',
+  withStrangerTitle: 'ఇతరులతో పంపండి లేదా స్వీకరించండి',
+  sendStrangerTitle: 'పంపండి',
+  sendStrangerDesc: 'QR / కోడ్',
+  receiveStrangerTitle: 'స్వీకరించండి',
+  receiveStrangerDesc: 'స్కాన్ / కోడ్',
+  addContactTab: 'కాంటాక్ట్ జోడించు',
+  myIdTab: 'నా ID',
+  scanIdQr: 'కాంటాక్ట్ QR స్కాన్ చేయండి',
+  contactIdLabel: '8-అంకెల DocBeam ID',
+  contactNameLabel: 'కాంటాక్ట్ పేరు',
+  contactNamePlaceholder: 'ఉదా. ఆఫీస్ PC',
+  saveContactBtn: 'కాంటాక్ట్ సేవ్ చేయండి',
+  invalidDocBeamId: 'సరైన 8-అంకెల DocBeam ID నమోదు చేయండి.',
+  cannotAddSelf: 'ఇది మీ స్వంత DocBeam ID.',
+  yourDocBeamId: 'మీ శాశ్వత ID',
+  copyId: 'ID కాపీ',
+  shareMyId: 'నా ID షేర్',
+  sendToPrefix: 'పంపండి:',
+  ringingPrefix: 'రింగ్ అవుతోంది',
+  sendWakeLink: 'వేక్ లింక్ పంపండి',
+  declinedSuffix: 'బదిలీని తిరస్కరించారు.',
+  wantsToSend: 'పంపాలనుకుంటున్నారు',
+  acceptBtn: 'అంగీకరించు',
+  declineBtn: 'తిరస్కరించు',
+  saveToContactsBtn: 'కాంటాక్ట్‌లలో సేవ్',
+  savedToContactsBadge: 'కాంటాక్ట్‌లలో సేవ్ అయింది',
+  cancelBtn: 'రద్దు',
 };
 
 export const TRANSLATIONS: Record<LangCode, Strings> = { en, hi, mr, bn, ta, te };

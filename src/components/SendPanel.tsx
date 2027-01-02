@@ -12,15 +12,19 @@ import {
   FileText,
   FileVideo,
   Pause,
+  PhoneOutgoing,
   Play,
   RefreshCw,
   Send,
   Share2,
   ShieldCheck,
   Sparkles,
+  UserPlus,
   X,
 } from 'lucide-react';
+import type { SavedContact, UserProfile } from '../lib/contacts';
 import { shareTextOrUrl } from '../lib/fileWriter';
+import { ringContact, type OutgoingRingHandle } from '../lib/inboxService';
 import type { Strings } from '../lib/i18n';
 import {
   buildShareUrl,
@@ -65,6 +69,10 @@ interface QueuedFile {
 interface SendPanelProps {
   t: Strings;
   publicUrl: string;
+  profile: UserProfile;
+  contacts: SavedContact[];
+  targetContact?: SavedContact | null;
+  onSaveContact: (id: string, name: string) => void;
   onBack: () => void;
 }
 
@@ -93,17 +101,31 @@ function renderFileIcon(file: File) {
   return <FileIcon className="h-4 w-4 shrink-0 text-[#78716C]" />;
 }
 
-export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
+export function SendPanel({
+  t,
+  publicUrl,
+  profile,
+  contacts,
+  targetContact = null,
+  onSaveContact,
+  onBack,
+}: SendPanelProps) {
   const native = isNativeApp();
+  const isDirectContact = Boolean(targetContact);
 
   const [roomCode, setRoomCode] = useState<string>(() => generateRoomCode());
   const [roomEpoch, setRoomEpoch] = useState<number>(0);
+  const [roomActive, setRoomActive] = useState<boolean>(() => !isDirectContact);
+  const [isRinging, setIsRinging] = useState<boolean>(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
   const [copiedTarget, setCopiedTarget] = useState<'code' | 'link' | null>(null);
 
   const [queue, setQueue] = useState<QueuedFile[]>([]);
-  const [status, setStatus] = useState<TransferStatus>('waiting');
+  const [status, setStatus] = useState<TransferStatus>(() =>
+    isDirectContact ? 'idle' : 'waiting'
+  );
   const [route, setRoute] = useState<ConnectionRoute>(null);
+  const [remotePeer, setRemotePeer] = useState<{ id: string; name: string } | null>(null);
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [autoPauseEnabled, setAutoPauseEnabled] = useState<boolean>(() => getAutoPauseSlow());
   const [notice, setNotice] = useState<string | null>(null);
@@ -116,6 +138,7 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   const [isDragging, setIsDragging] = useState<boolean>(false);
 
   const sessionRef = useRef<DocBeamSession | null>(null);
+  const ringHandleRef = useRef<OutgoingRingHandle | null>(null);
   const connectedPeerIdRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wakeLockRef = useRef(createWakeLockController());
@@ -141,9 +164,13 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   const speedSamplesRef = useRef<Array<{ t: number; bytes: number }>>([]);
   const slowSinceRef = useRef<number | null>(null);
   const autoPauseEnabledRef = useRef<boolean>(autoPauseEnabled);
+  const profileRef = useRef<UserProfile>(profile);
+  const targetContactRef = useRef<SavedContact | null>(targetContact);
   const tRef = useRef(t);
   tRef.current = t;
   autoPauseEnabledRef.current = autoPauseEnabled;
+  profileRef.current = profile;
+  targetContactRef.current = targetContact;
 
   const formattedCode = formatRoomCode(roomCode);
   const shareUrl = buildShareUrl(roomCode, native ? publicUrl : undefined);
@@ -152,8 +179,24 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
     queueRef.current = queue;
   }, [queue]);
 
-  // Generate QR code immediately whenever room code or public URL changes
+  // Stop outgoing ring helper
+  const stopRinging = useCallback((sendCancel: boolean) => {
+    if (ringHandleRef.current) {
+      ringHandleRef.current.cancel(sendCancel);
+      ringHandleRef.current = null;
+    }
+    setIsRinging(false);
+  }, []);
+
   useEffect(() => {
+    return () => {
+      stopRinging(true);
+    };
+  }, [stopRinging]);
+
+  // Generate QR code immediately whenever in Stranger mode
+  useEffect(() => {
+    if (isDirectContact) return;
     let cancelled = false;
     QRCode.toDataURL(shareUrl, {
       width: 240,
@@ -170,7 +213,7 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
     return () => {
       cancelled = true;
     };
-  }, [shareUrl]);
+  }, [isDirectContact, shareUrl]);
 
   const waitWhilePaused = useCallback(async () => {
     while (pausedRef.current && !abortedRef.current) {
@@ -415,8 +458,10 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
     [waitWhilePaused]
   );
 
-  // Immediately initialize multi-relay MQTT WebRTC sender room on mount / code change / recovery
+  // Initialize multi-relay MQTT WebRTC sender room when roomActive is true
   useEffect(() => {
+    if (!roomActive) return;
+
     let disposed = false;
     let routeTimers: number[] = [];
     relayErroredRef.current = false;
@@ -455,12 +500,22 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
           abortedRef.current = true;
         }
 
+        // Receiver answered — stop ringing inbox immediately
+        stopRinging(false);
+
         connectedPeerIdRef.current = peerId;
         abortedRef.current = false;
         setNotice(null);
         setRoute(null);
         setStatus('connected');
         scheduleRouteDetection(session, peerId);
+
+        // Exchange DocBeam ID & name for optional "Save to Contacts"
+        void safeSendControl(session, peerId, {
+          type: 'PEER_INFO',
+          id: profileRef.current.id,
+          name: profileRef.current.name,
+        });
 
         if (
           queueRef.current.length > 0 &&
@@ -479,6 +534,13 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
 
       session.ctrlAction.onMessage((raw, ctx) => {
         if (disposed || ctx.peerId !== connectedPeerIdRef.current || !isControlMessage(raw)) {
+          return;
+        }
+
+        if (raw.type === 'PEER_INFO') {
+          if (raw.id && raw.id !== profileRef.current.id) {
+            setRemotePeer({ id: raw.id, name: raw.name || raw.id });
+          }
           return;
         }
 
@@ -591,10 +653,19 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
       sessionRef.current?.leave();
       sessionRef.current = null;
     };
-  }, [beginQueueHandshake, roomCode, roomEpoch, sendFileStartForIndex, streamSingleFileFromChunk]);
+  }, [
+    beginQueueHandshake,
+    roomActive,
+    roomCode,
+    roomEpoch,
+    sendFileStartForIndex,
+    stopRinging,
+    streamSingleFileFromChunk,
+  ]);
 
   // Wake / network recovery: verify idle sender room is still alive and rejoin cleanly if dropped
   useEffect(() => {
+    if (!roomActive) return;
     const verifySenderRoom = () => {
       if (document.visibilityState === 'hidden') return;
       if (connectedPeerIdRef.current || transferringRef.current) return;
@@ -610,7 +681,7 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
       window.removeEventListener('online', verifySenderRoom);
       document.removeEventListener('visibilitychange', verifySenderRoom);
     };
-  }, []);
+  }, [roomActive]);
 
   // Auto-pause if rolling speed stays under 250 KB/s for 10 continuous seconds
   useEffect(() => {
@@ -718,6 +789,7 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   }, [triggerPause]);
 
   const handleCancelSending = useCallback(() => {
+    stopRinging(true);
     abortedRef.current = true;
     pausedRef.current = false;
     transferringRef.current = false;
@@ -731,22 +803,79 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
       void safeSendControl(session, peerId, { type: 'CANCEL', reason: t.cancelledBySender });
     }
     connectedPeerIdRef.current = null;
+    if (isDirectContact) {
+      setRoomActive(false);
+    }
     setRoute(null);
     setProgress(null);
     setDoneSummary(null);
     setNotice(t.transferCancelled);
     setStatus('cancelled');
-  }, [t.cancelledBySender, t.transferCancelled]);
+  }, [isDirectContact, stopRinging, t.cancelledBySender, t.transferCancelled]);
+
+  const handleStartContactRing = useCallback(() => {
+    const contact = targetContactRef.current;
+    const items = queueRef.current;
+    if (!contact || items.length === 0) return;
+
+    const freshCode = generateRoomCode();
+    const totalSize = items.reduce((sum, item) => sum + item.file.size, 0);
+
+    batchCompletedRef.current = false;
+    setDoneSummary(null);
+    setNotice(null);
+    setRoomCode(freshCode);
+    setRoomActive(true);
+    setIsRinging(true);
+    setStatus('waiting');
+
+    stopRinging(false);
+    setIsRinging(true);
+
+    void ringContact(
+      contact.id,
+      {
+        fromId: profileRef.current.id,
+        fromName: profileRef.current.name,
+        fileCount: items.length,
+        totalSize,
+        sessionCode: freshCode,
+      },
+      {
+        onDeclined: () => {
+          ringHandleRef.current = null;
+          setIsRinging(false);
+          setRoomActive(false);
+          setStatus('idle');
+          setNotice(`${contact.name} ${tRef.current.declinedSuffix}`);
+        },
+      }
+    ).then((handle) => {
+      ringHandleRef.current = handle;
+    });
+  }, [stopRinging]);
+
+  const handleCancelRing = useCallback(() => {
+    stopRinging(true);
+    setRoomActive(false);
+    setStatus('idle');
+    setNotice(null);
+  }, [stopRinging]);
 
   const handleBackClick = useCallback(() => {
-    const active = status === 'transferring' || status === 'paused' || status === 'connecting';
+    const active =
+      isRinging || status === 'transferring' || status === 'paused' || status === 'connecting';
     if (active) {
-      const ok = window.confirm(t.confirmCancelBack);
-      if (!ok) return;
-      handleCancelSending();
+      if (isRinging && !transferringRef.current) {
+        handleCancelRing();
+      } else {
+        const ok = window.confirm(t.confirmCancelBack);
+        if (!ok) return;
+        handleCancelSending();
+      }
     }
     onBack();
-  }, [handleCancelSending, onBack, status, t.confirmCancelBack]);
+  }, [handleCancelRing, handleCancelSending, isRinging, onBack, status, t.confirmCancelBack]);
 
   const handleCopyText = useCallback(async (text: string, target: 'code' | 'link') => {
     try {
@@ -781,20 +910,22 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
     const peerId = connectedPeerIdRef.current;
     if (session && peerId && queueRef.current.length > 0) {
       void beginQueueHandshake(session, peerId);
+    } else if (isDirectContact && queueRef.current.length > 0) {
+      handleStartContactRing();
     }
-  }, [beginQueueHandshake]);
+  }, [beginQueueHandshake, handleStartContactRing, isDirectContact]);
 
   const handleSendMoreFiles = useCallback(() => {
     batchCompletedRef.current = false;
     setQueue([]);
     setDoneSummary(null);
     setNotice(null);
-    setStatus(connectedPeerIdRef.current ? 'connected' : 'waiting');
+    setStatus(connectedPeerIdRef.current ? 'connected' : isDirectContact ? 'idle' : 'waiting');
     fileInputRef.current?.click();
-  }, []);
+  }, [isDirectContact]);
 
   const statusPill: Record<TransferStatus, { label: string; dot: string; style: string }> = {
-    idle: { label: t.statusWaitingReceiver, dot: 'bg-[#D97706]', style: 'bg-[#FEF3C7]/70 text-[#92400E]' },
+    idle: { label: t.statusReady, dot: 'bg-[#A8A29E]', style: 'bg-[#EFECE6] text-[#57534E]' },
     waiting: { label: t.statusWaitingReceiver, dot: 'bg-[#D97706]', style: 'bg-[#FEF3C7]/70 text-[#92400E]' },
     connecting: { label: t.statusConnecting, dot: 'bg-[#D97706] animate-pulse', style: 'bg-[#FEF3C7] text-[#92400E]' },
     connected: { label: t.statusConnected, dot: 'bg-[#15803D]', style: 'bg-[#F0FDF4] text-[#15803D]' },
@@ -821,6 +952,7 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
   const receiverConnected =
     Boolean(connectedPeerIdRef.current) &&
     (status === 'connected' || status === 'completed');
+  const remoteIsSaved = remotePeer ? contacts.some((c) => c.id === remotePeer.id) : false;
 
   return (
     <div className="min-h-dvh bg-[#F7F5F0] text-[#1C1917]">
@@ -837,7 +969,9 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
               <ArrowLeft className="h-5 w-5" />
               <span className="hidden sm:inline">{t.back}</span>
             </button>
-            <h1 className="text-lg font-bold tracking-tight text-[#1C1917]">{t.sendTitle}</h1>
+            <h1 className="truncate text-lg font-bold tracking-tight text-[#1C1917]">
+              {targetContact ? `${t.sendToPrefix} ${targetContact.name}` : t.sendTitle}
+            </h1>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
@@ -867,8 +1001,50 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
         />
 
         <main className="space-y-4">
-          {/* Active Transfer View */}
-          {isActivelyTransferring ? (
+          {/* Ringing Contact View */}
+          {isRinging && targetContact && !isActivelyTransferring ? (
+            <section className="rounded-2xl border border-[#E5E0D8] bg-white p-6 text-center shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+              <div className="mx-auto mb-3.5 flex h-16 w-16 items-center justify-center rounded-full bg-[#FEF3C7] text-[#B45309]">
+                <PhoneOutgoing className="h-7 w-7 animate-pulse" />
+              </div>
+              <h2 className="text-lg font-bold text-[#1C1917]">
+                {t.ringingPrefix} {targetContact.name}...
+              </h2>
+              <p className="font-mono-tabular mt-1 text-xs text-[#78716C]">
+                {queue.length} {queue.length === 1 ? t.fileSingular : t.filePlural} •{' '}
+                {formatBytes(totalQueueBytes)}
+              </p>
+
+              <div className="mt-5 space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleShareLink()}
+                  className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#B45309] px-4 text-sm font-semibold text-white transition active:bg-[#92400E]"
+                >
+                  {copiedTarget === 'link' ? (
+                    <>
+                      <Check className="h-4 w-4" />
+                      {t.linkCopied}
+                    </>
+                  ) : (
+                    <>
+                      <Share2 className="h-4 w-4" />
+                      {t.sendWakeLink}
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleCancelRing}
+                  className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 text-sm font-semibold text-[#DC2626] transition active:bg-[#FEE2E2]"
+                >
+                  <X className="h-4 w-4" />
+                  {t.cancelBtn}
+                </button>
+              </div>
+            </section>
+          ) : isActivelyTransferring ? (
             <div className="space-y-3">
               <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
                 <div className="mb-1 flex items-center justify-between gap-2">
@@ -1046,6 +1222,22 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
                     <FilePlus2 className="h-4 w-4" />
                     {t.sendMoreFiles}
                   </button>
+
+                  {remotePeer && !remoteIsSaved && (
+                    <button
+                      type="button"
+                      onClick={() => onSaveContact(remotePeer.id, remotePeer.name)}
+                      className="flex min-h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-[#BBF7D0] bg-white px-3 text-xs font-semibold text-[#15803D] transition active:bg-[#F0FDF4]"
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      Save {remotePeer.name} {t.saveToContactsBtn}
+                    </button>
+                  )}
+                  {remotePeer && remoteIsSaved && !isDirectContact && (
+                    <p className="text-center text-[11px] font-medium text-[#15803D]/90">
+                      {t.savedToContactsBadge}
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -1143,7 +1335,7 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
                       {t.intactNote}
                     </p>
 
-                    {receiverConnected && (
+                    {(receiverConnected || isDirectContact) && (
                       <button
                         type="button"
                         onClick={handleStartManualSend}
@@ -1157,80 +1349,82 @@ export function SendPanel({ t, publicUrl, onBack }: SendPanelProps) {
                 )}
               </section>
 
-              {/* Step 2: Instant Pairing Card — always visible directly below document picker */}
-              <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 text-center shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
-                <h2 className="mb-3.5 text-left text-sm font-bold text-[#1C1917]">
-                  {t.stepSharePairing}
-                </h2>
+              {/* Step 2: Instant Pairing Card — shown in Stranger mode only */}
+              {!isDirectContact && (
+                <section className="rounded-2xl border border-[#E5E0D8] bg-white p-5 text-center shadow-[0_1px_2px_rgba(28,25,23,0.04)]">
+                  <h2 className="mb-3.5 text-left text-sm font-bold text-[#1C1917]">
+                    {t.stepSharePairing}
+                  </h2>
 
-                <div className="mx-auto mb-3.5 flex h-44 w-44 items-center justify-center overflow-hidden rounded-xl border border-[#E5E0D8] bg-white p-2">
-                  {qrDataUrl ? (
-                    <img
-                      src={qrDataUrl}
-                      alt={`QR ${formattedCode}`}
-                      className="h-full w-full object-contain"
-                    />
-                  ) : (
-                    <span className="text-xs text-[#78716C]">QR…</span>
-                  )}
-                </div>
-
-                <div className="text-[11px] font-medium tracking-wider text-[#78716C] uppercase">
-                  {t.sixDigitCode}
-                </div>
-
-                <div className="mt-1 flex items-center justify-center gap-2">
-                  <div className="font-mono-tabular text-3xl font-bold tracking-[0.12em] text-[#1C1917]">
-                    {formattedCode}
+                  <div className="mx-auto mb-3.5 flex h-44 w-44 items-center justify-center overflow-hidden rounded-xl border border-[#E5E0D8] bg-white p-2">
+                    {qrDataUrl ? (
+                      <img
+                        src={qrDataUrl}
+                        alt={`QR ${formattedCode}`}
+                        className="h-full w-full object-contain"
+                      />
+                    ) : (
+                      <span className="text-xs text-[#78716C]">QR…</span>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    aria-label={t.newCodeAria}
-                    onClick={handleRegenerateCode}
-                    className="flex h-9 w-9 items-center justify-center rounded-lg text-[#78716C] transition active:bg-[#EFEBE3] active:text-[#1C1917]"
-                  >
-                    <RefreshCw className="h-4 w-4" />
-                  </button>
-                </div>
 
-                <div className="mt-4 grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyText(roomCode, 'code')}
-                    className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-3 text-xs font-semibold text-[#1C1917] transition active:bg-[#EFEBE3]"
-                  >
-                    {copiedTarget === 'code' ? (
-                      <>
-                        <Check className="h-4 w-4 text-[#15803D]" />
-                        {t.copied}
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-4 w-4 text-[#78716C]" />
-                        {t.copyCode}
-                      </>
-                    )}
-                  </button>
+                  <div className="text-[11px] font-medium tracking-wider text-[#78716C] uppercase">
+                    {t.sixDigitCode}
+                  </div>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleShareLink()}
-                    className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl bg-[#B45309] px-3 text-xs font-semibold text-white transition active:bg-[#92400E]"
-                  >
-                    {copiedTarget === 'link' ? (
-                      <>
-                        <Check className="h-4 w-4" />
-                        {t.linkCopied}
-                      </>
-                    ) : (
-                      <>
-                        <Share2 className="h-4 w-4" />
-                        {t.shareLink}
-                      </>
-                    )}
-                  </button>
-                </div>
-              </section>
+                  <div className="mt-1 flex items-center justify-center gap-2">
+                    <div className="font-mono-tabular text-3xl font-bold tracking-[0.12em] text-[#1C1917]">
+                      {formattedCode}
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={t.newCodeAria}
+                      onClick={handleRegenerateCode}
+                      className="flex h-9 w-9 items-center justify-center rounded-lg text-[#78716C] transition active:bg-[#EFEBE3] active:text-[#1C1917]"
+                    >
+                      <RefreshCw className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText(roomCode, 'code')}
+                      className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-3 text-xs font-semibold text-[#1C1917] transition active:bg-[#EFEBE3]"
+                    >
+                      {copiedTarget === 'code' ? (
+                        <>
+                          <Check className="h-4 w-4 text-[#15803D]" />
+                          {t.copied}
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-4 w-4 text-[#78716C]" />
+                          {t.copyCode}
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleShareLink()}
+                      className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl bg-[#B45309] px-3 text-xs font-semibold text-white transition active:bg-[#92400E]"
+                    >
+                      {copiedTarget === 'link' ? (
+                        <>
+                          <Check className="h-4 w-4" />
+                          {t.linkCopied}
+                        </>
+                      ) : (
+                        <>
+                          <Share2 className="h-4 w-4" />
+                          {t.shareLink}
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </section>
+              )}
 
               {notice && (
                 <div className="rounded-xl border border-[#E5E0D8] bg-white px-3.5 py-2.5 text-center text-xs font-medium text-[#57534E]">

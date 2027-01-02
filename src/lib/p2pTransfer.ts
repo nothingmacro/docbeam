@@ -93,6 +93,12 @@ export interface CancelMessage {
   reason?: string;
 }
 
+export interface PeerInfoMessage {
+  type: 'PEER_INFO';
+  id: string;
+  name: string;
+}
+
 export type ControlMessage =
   | QueueMetaMessage
   | FileStartMessage
@@ -102,7 +108,8 @@ export type ControlMessage =
   | ResumeFromMessage
   | PauseMessage
   | ResumeMessage
-  | CancelMessage;
+  | CancelMessage
+  | PeerInfoMessage;
 
 export interface ChunkSliceMeta {
   q: string; // queueId
@@ -203,7 +210,8 @@ export function isControlMessage(value: unknown): value is ControlMessage {
     type === 'RESUME_FROM' ||
     type === 'PAUSE' ||
     type === 'RESUME' ||
-    type === 'CANCEL'
+    type === 'CANCEL' ||
+    type === 'PEER_INFO'
   );
 }
 
