@@ -1,3 +1,4 @@
+import { isRegistryConfigured, lookupUser } from './identity';
 import { getPublicWebUrl, sanitizeBaseUrl } from './p2pConfig';
 
 export const PROFILE_STORAGE_KEY = 'docbeam_profile';
@@ -220,4 +221,61 @@ export function getInitials(name: string): string {
     return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
   }
   return cleaned.slice(0, 1).toUpperCase();
+}
+
+export async function syncSavedContactsWithRegistry(): Promise<SavedContact[] | null> {
+  if (!isRegistryConfigured()) {
+    return null;
+  }
+  const current = getSavedContacts();
+  if (current.length === 0) {
+    return current;
+  }
+
+  const results = await Promise.allSettled(
+    current.map((contact) => lookupUser(contact.userId)),
+  );
+
+  let changed = false;
+  const next: SavedContact[] = [];
+
+  for (let i = 0; i < current.length; i += 1) {
+    const contact = current[i];
+    const settled = results[i];
+
+    // Keep contact untouched on transient network/lookup failure
+    if (settled.status !== 'fulfilled') {
+      next.push(contact);
+      continue;
+    }
+
+    const remote = settled.value;
+    if (!remote || remote.uid !== contact.uid) {
+      // Dead or replaced User ID: prune automatically
+      changed = true;
+      continue;
+    }
+
+    const prevKey = JSON.stringify(contact.publicKeyJwk);
+    const nextKey = JSON.stringify(remote.publicKeyJwk);
+    const nextName = remote.displayName
+      ? sanitizeDisplayName(remote.displayName, contact.userId)
+      : contact.displayName;
+
+    if (prevKey !== nextKey || nextName !== contact.displayName) {
+      changed = true;
+      next.push({
+        ...contact,
+        displayName: nextName,
+        publicKeyJwk: remote.publicKeyJwk,
+      });
+    } else {
+      next.push(contact);
+    }
+  }
+
+  if (changed) {
+    writeContacts(next);
+  }
+  return next;
 }

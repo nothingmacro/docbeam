@@ -2,6 +2,7 @@ import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
+import { Loader2, Zap } from 'lucide-react';
 import {
   ContactsModal,
   type ContactsModalTab,
@@ -17,6 +18,7 @@ import {
   parseAddContactPayload,
   removeSavedContact,
   saveProfile,
+  syncSavedContactsWithRegistry,
   tryNormalizeHandle,
   updateProfileDisplayName,
   upsertContact,
@@ -42,7 +44,13 @@ import {
   saveLanguage,
   type LangCode,
 } from './lib/i18n';
-import { computeMatchCode } from './lib/identity';
+import {
+  computeMatchCode,
+  deleteMyUserId,
+  downloadRecoveryKeyFile,
+  isRegistryConfigured,
+  tryAutoRestoreProfile,
+} from './lib/identity';
 import {
   notifyIncomingOffer,
   registerNotificationTapHandler,
@@ -85,6 +93,9 @@ export function App() {
   const [deepLinkCode, setDeepLinkCode] = useState<string>(() => getDeepLinkCode());
   const [lang, setLang] = useState<LangCode>(() => getSavedLanguage() ?? 'en');
   const [profile, setProfile] = useState<UserProfile | null>(() => getSavedProfile());
+  const [bootChecking, setBootChecking] = useState<boolean>(
+    () => !getSavedProfile() && Capacitor.isNativePlatform() && isRegistryConfigured()
+  );
   const [contacts, setContacts] = useState<SavedContact[]>(() => getSavedContacts());
   const [targetContact, setTargetContact] = useState<SavedContact | null>(null);
 
@@ -154,6 +165,48 @@ export function App() {
   useEffect(() => {
     void wipeQuarantineCache();
   }, []);
+
+  // Silent ANDROID_ID auto-restore on native APK reinstall before showing Onboarding
+  useEffect(() => {
+    if (!bootChecking) return;
+    let disposed = false;
+    void tryAutoRestoreProfile()
+      .then((restored) => {
+        if (disposed || !restored) return;
+        const saved = saveProfile(restored);
+        setProfile(saved);
+        void requestNotificationPermission();
+        const pendingAdd = getDeepLinkAddContact();
+        if (pendingAdd) {
+          setAddPrefill(pendingAdd);
+          setContactsModalTab('add');
+          setContactsModalOpen(true);
+        }
+        setScreen(getDeepLinkCode() ? 'receive' : 'home');
+      })
+      .finally(() => {
+        if (!disposed) {
+          setBootChecking(false);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [bootChecking]);
+
+  // Automatically remove dead/replaced contacts and refresh same-owner public keys
+  useEffect(() => {
+    if (!profile || !isRegistryConfigured()) return;
+    let disposed = false;
+    void syncSavedContactsWithRegistry().then((updated) => {
+      if (!disposed && updated) {
+        setContacts(updated);
+      }
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [profile?.userId]);
 
   // Global persistent Quiet Inbox listener: mounted ONCE whenever profile exists
   useEffect(() => {
@@ -447,6 +500,40 @@ export function App() {
     </div>
   ) : null;
 
+  const handleBackupKeyFile = useCallback(async () => {
+    await downloadRecoveryKeyFile();
+  }, []);
+
+  const handleDeleteUserId = useCallback(async () => {
+    if (!profile) return;
+    await deleteMyUserId(profile.userId);
+    inboxRef.current?.leave();
+    inboxRef.current = null;
+    setInboxOffers([]);
+    setQuarantinedFiles([]);
+    setTargetContact(null);
+    setSettingsOpen(false);
+    setContactsModalOpen(false);
+    setContactsScannerOpen(false);
+    setReceiveScannerOpen(false);
+    setProfile(null);
+    setScreen('onboarding');
+  }, [profile]);
+
+  if (bootChecking) {
+    return (
+      <div className="min-h-dvh bg-[#F7F5F0] text-[#1C1917]">
+        <div className="pt-safe pb-safe mx-auto flex min-h-dvh w-full max-w-md flex-col items-center justify-center px-4 text-center">
+          <div className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#B45309] text-white shadow-sm">
+            <Zap className="h-7 w-7" />
+          </div>
+          <h1 className="text-xl font-bold tracking-tight text-[#1C1917]">DocBeam</h1>
+          <Loader2 className="mt-4 h-5 w-5 animate-spin text-[#B45309]" />
+        </div>
+      </div>
+    );
+  }
+
   if (screen === 'onboarding' || !profile) {
     return (
       <OnboardingScreen
@@ -521,6 +608,8 @@ export function App() {
         onNameChange={handleNameChange}
         onPublicUrlChange={handlePublicUrlChange}
         onTurnUrlChange={handleTurnUrlChange}
+        onBackupKeyFile={handleBackupKeyFile}
+        onDeleteUserId={handleDeleteUserId}
         onAcceptOffer={handleAcceptOffer}
         onDismissOffer={handleDismissOffer}
         onSaveQuarantinedFile={handleSaveQuarantinedFile}

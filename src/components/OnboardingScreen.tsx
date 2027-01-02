@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
-import { ArrowLeft, AtSign, Check, Loader2, X, Zap } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowLeft, AtSign, Check, KeyRound, Loader2, X, Zap } from 'lucide-react';
 import {
   sanitizeHandleInput,
   tryNormalizeHandle,
   type UserProfile,
 } from '../lib/contacts';
-import { checkHandleAvailability, claimUniqueHandle } from '../lib/identity';
+import { checkHandleAvailability, claimUniqueHandle, restoreFromKeyFile } from '../lib/identity';
 import { LANGUAGES, TRANSLATIONS, type LangCode } from '../lib/i18n';
 
 type HandleStatus = 'idle' | 'invalid' | 'checking' | 'available' | 'taken';
@@ -27,7 +27,9 @@ export function OnboardingScreen({
   const [nameInput, setNameInput] = useState<string>(initialName);
   const [handleStatus, setHandleStatus] = useState<HandleStatus>('idle');
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [restoring, setRestoring] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const t = TRANSLATIONS[selected];
 
   useEffect(() => {
@@ -67,7 +69,7 @@ export function OnboardingScreen({
 
   const handleFinish = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (submitting) return;
+    if (submitting || restoring) return;
     const normalized = tryNormalizeHandle(handleInput);
     if (!normalized) {
       setHandleStatus('invalid');
@@ -102,11 +104,35 @@ export function OnboardingScreen({
     }
   };
 
+  const handleRestoreFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || restoring || submitting) return;
+
+    setRestoring(true);
+    setErrorMsg(null);
+    try {
+      const jsonText = await file.text();
+      const restored = await restoreFromKeyFile(jsonText);
+      onContinue(selected, {
+        uid: restored.uid,
+        userId: restored.userId,
+        displayName: restored.displayName,
+        publicKeyJwk: restored.publicKeyJwk,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : t.restoreKeyFileFailed;
+      setErrorMsg(message || t.restoreKeyFileFailed);
+      setRestoring(false);
+    }
+  };
+
   const canSubmit =
     Boolean(tryNormalizeHandle(handleInput)) &&
     handleStatus !== 'taken' &&
     handleStatus !== 'checking' &&
-    !submitting;
+    !submitting &&
+    !restoring;
 
   return (
     <div className="min-h-dvh bg-[#F7F5F0] text-[#1C1917]">
@@ -267,7 +293,7 @@ export function OnboardingScreen({
               </div>
             </div>
 
-            <div className="pt-8 pb-2">
+            <div className="space-y-2 pt-8 pb-2">
               <button
                 type="submit"
                 disabled={!canSubmit}
@@ -275,6 +301,27 @@ export function OnboardingScreen({
               >
                 {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
                 {t.continueBtn}
+              </button>
+
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".docbeamkey,application/json,.json"
+                onChange={(e) => void handleRestoreFileChange(e)}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={restoring || submitting}
+                onClick={() => fileInputRef.current?.click()}
+                className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl px-4 text-xs font-semibold text-[#78716C] transition active:bg-[#E5E0D8]/60 active:text-[#1C1917] disabled:opacity-50"
+              >
+                {restoring ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#B45309]" />
+                ) : (
+                  <KeyRound className="h-3.5 w-3.5 text-[#B45309]" />
+                )}
+                {restoring ? t.restoringAccount : t.restoreFromKeyFileBtn}
               </button>
             </div>
           </form>

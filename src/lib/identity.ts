@@ -1,18 +1,36 @@
+import { Capacitor } from '@capacitor/core';
+import { Device } from '@capacitor/device';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
-import { getAuth, signInAnonymously, type Auth } from 'firebase/auth';
 import {
+  createUserWithEmailAndPassword,
+  getAuth,
+  signInAnonymously,
+  signInWithEmailAndPassword,
+  signOut,
+  type Auth,
+} from 'firebase/auth';
+import {
+  deleteDoc,
   doc,
   getDoc,
   getFirestore,
   runTransaction,
   serverTimestamp,
+  setDoc,
+  updateDoc,
   type Firestore,
 } from 'firebase/firestore';
 import { sha256 } from 'js-sha256';
 
 const KEYPAIR_STORAGE_KEY = 'docbeam_keypair';
+const PROFILE_STORAGE_KEY = 'docbeam_profile';
+const RECOVERY_KEY_STORAGE_KEY = 'docbeam_recovery_key';
+const WEB_DEVICE_CREDS_STORAGE_KEY = 'docbeam_web_device_creds';
 const LOCAL_UID_STORAGE_KEY = 'docbeam_local_uid';
 const USERNAMES_COLLECTION = 'usernames';
+const DEVICES_COLLECTION = 'devices';
 const HANDLE_REGEX = /^[a-z0-9_]{3,20}$/;
 
 export interface StoredKeyPairJwk {
@@ -32,6 +50,19 @@ export interface RegistryUser {
   userId: string;
   displayName: string;
   publicKeyJwk: JsonWebKey;
+}
+
+export interface RecoveryKeyData {
+  version?: number;
+  handle: string;
+  email: string;
+  secret: string;
+}
+
+interface DeviceCredentials {
+  email: string;
+  secret: string;
+  isDeviceBound: boolean;
 }
 
 let cachedApp: FirebaseApp | null = null;
@@ -103,6 +134,145 @@ function getOrCreateLocalUid(): string {
   }
 }
 
+function generateRandomHex32(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function getDeviceCredentials(): Promise<DeviceCredentials> {
+  if (Capacitor.isNativePlatform()) {
+    const { identifier } = await Device.getId();
+    const cleanId = identifier.trim();
+    if (cleanId) {
+      const idHash = sha256(`docbeam-v1-id:${cleanId}`).slice(0, 32);
+      const secret = sha256(`docbeam-v1-secret:${cleanId}`).slice(0, 32);
+      return {
+        email: `dev_${idHash}@device.docbeam.app`,
+        secret,
+        isDeviceBound: true,
+      };
+    }
+  }
+
+  try {
+    const raw = localStorage.getItem(WEB_DEVICE_CREDS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<DeviceCredentials>;
+      if (
+        typeof parsed.email === 'string' &&
+        parsed.email.trim() &&
+        typeof parsed.secret === 'string' &&
+        parsed.secret.length >= 16
+      ) {
+        return {
+          email: parsed.email.trim(),
+          secret: parsed.secret,
+          isDeviceBound: false,
+        };
+      }
+    }
+  } catch {
+    // Regenerate web credentials if stored JSON is invalid.
+  }
+
+  const creds: DeviceCredentials = {
+    email: `web_${generateRandomHex32()}@device.docbeam.app`,
+    secret: generateRandomHex32(),
+    isDeviceBound: false,
+  };
+  try {
+    localStorage.setItem(
+      WEB_DEVICE_CREDS_STORAGE_KEY,
+      JSON.stringify({ email: creds.email, secret: creds.secret }),
+    );
+  } catch {
+    // Continue in memory if localStorage is unavailable.
+  }
+  return creds;
+}
+
+function saveRecoveryKeyToStorage(data: { handle: string; email: string; secret: string }): void {
+  try {
+    localStorage.setItem(RECOVERY_KEY_STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
+function readRecoveryKeyFromStorage(): { handle: string; email: string; secret: string } | null {
+  try {
+    const raw = localStorage.getItem(RECOVERY_KEY_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<RecoveryKeyData>;
+    if (
+      typeof parsed.handle === 'string' &&
+      parsed.handle.trim() &&
+      typeof parsed.email === 'string' &&
+      parsed.email.trim() &&
+      typeof parsed.secret === 'string' &&
+      parsed.secret.trim()
+    ) {
+      return {
+        handle: normalizeHandle(parsed.handle),
+        email: parsed.email.trim(),
+        secret: parsed.secret.trim(),
+      };
+    }
+  } catch {
+    // Ignore malformed recovery data.
+  }
+  return null;
+}
+
+function saveProfileToStorage(profile: RegistryUser): void {
+  try {
+    localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
+async function writeRecoveryKeyFileSilently(data: {
+  handle: string;
+  email: string;
+  secret: string;
+}): Promise<void> {
+  if (!Capacitor.isNativePlatform()) {
+    return;
+  }
+  try {
+    const content = JSON.stringify(
+      { version: 1, handle: data.handle, email: data.email, secret: data.secret },
+      null,
+      2,
+    );
+    await Filesystem.writeFile({
+      path: `DocBeam/${data.handle}.docbeamkey`,
+      data: content,
+      directory: Directory.Documents,
+      encoding: Encoding.UTF8,
+      recursive: true,
+    });
+  } catch {
+    // Silently ignore Android permission or filesystem errors.
+  }
+}
+
+function getAuthErrorCode(err: unknown): string {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' ? code : '';
+  }
+  return '';
+}
+
 export async function ensureAnonymousAuth(): Promise<string> {
   const auth = getFirebaseAuth();
   if (!auth) {
@@ -150,22 +320,7 @@ async function importEcdsaKeyPair(stored: StoredKeyPairJwk): Promise<DeviceKeyPa
   };
 }
 
-async function loadOrGenerateKeyPair(): Promise<DeviceKeyPair> {
-  try {
-    const raw = localStorage.getItem(KEYPAIR_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<StoredKeyPairJwk>;
-      if (isValidJwk(parsed.publicKeyJwk) && isValidJwk(parsed.privateKeyJwk)) {
-        return await importEcdsaKeyPair({
-          publicKeyJwk: parsed.publicKeyJwk,
-          privateKeyJwk: parsed.privateKeyJwk,
-        });
-      }
-    }
-  } catch {
-    // Regenerate a fresh keypair if stored data is missing or invalid.
-  }
-
+async function generateAndStoreKeyPair(): Promise<DeviceKeyPair> {
   const generated = await crypto.subtle.generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' },
     true,
@@ -184,12 +339,33 @@ async function loadOrGenerateKeyPair(): Promise<DeviceKeyPair> {
     // Continue with the in-memory keypair if localStorage is unavailable.
   }
 
-  return {
+  const pair: DeviceKeyPair = {
     publicKey: generated.publicKey,
     privateKey: generated.privateKey,
     publicKeyJwk,
     privateKeyJwk,
   };
+  cachedKeyPairPromise = Promise.resolve(pair);
+  return pair;
+}
+
+async function loadOrGenerateKeyPair(): Promise<DeviceKeyPair> {
+  try {
+    const raw = localStorage.getItem(KEYPAIR_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StoredKeyPairJwk>;
+      if (isValidJwk(parsed.publicKeyJwk) && isValidJwk(parsed.privateKeyJwk)) {
+        return await importEcdsaKeyPair({
+          publicKeyJwk: parsed.publicKeyJwk,
+          privateKeyJwk: parsed.privateKeyJwk,
+        });
+      }
+    }
+  } catch {
+    // Regenerate a fresh keypair if stored data is missing or invalid.
+  }
+
+  return generateAndStoreKeyPair();
 }
 
 export async function getOrCreateKeyPair(): Promise<DeviceKeyPair> {
@@ -220,19 +396,113 @@ export async function checkHandleAvailability(handle: string): Promise<boolean> 
   return !snap.exists();
 }
 
+async function signInOrCreateDeviceUser(auth: Auth, creds: DeviceCredentials): Promise<string> {
+  if (auth.currentUser && auth.currentUser.email === creds.email) {
+    return auth.currentUser.uid;
+  }
+  try {
+    const signedIn = await signInWithEmailAndPassword(auth, creds.email, creds.secret);
+    return signedIn.user.uid;
+  } catch (err) {
+    const code = getAuthErrorCode(err);
+    if (
+      code === 'auth/user-not-found' ||
+      code === 'auth/invalid-credential' ||
+      code === 'auth/invalid-login-credentials'
+    ) {
+      const created = await createUserWithEmailAndPassword(auth, creds.email, creds.secret);
+      return created.user.uid;
+    }
+    throw err;
+  }
+}
+
+export async function tryAutoRestoreProfile(): Promise<RegistryUser | null> {
+  if (!Capacitor.isNativePlatform() || !isRegistryConfigured()) {
+    return null;
+  }
+  try {
+    if (localStorage.getItem(PROFILE_STORAGE_KEY)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  try {
+    const auth = getFirebaseAuth();
+    const db = getFirestoreDb();
+    if (!auth || !db) {
+      return null;
+    }
+
+    const creds = await getDeviceCredentials();
+    if (!creds.isDeviceBound) {
+      return null;
+    }
+
+    const credential = await signInWithEmailAndPassword(auth, creds.email, creds.secret);
+    const uid = credential.user.uid;
+
+    const deviceSnap = await getDoc(doc(db, DEVICES_COLLECTION, uid));
+    if (!deviceSnap.exists()) {
+      return null;
+    }
+    const deviceData = deviceSnap.data();
+    const handle = typeof deviceData.handle === 'string' ? normalizeHandle(deviceData.handle) : '';
+    if (!handle) {
+      return null;
+    }
+
+    const usernameRef = doc(db, USERNAMES_COLLECTION, handle);
+    const usernameSnap = await getDoc(usernameRef);
+    if (!usernameSnap.exists()) {
+      return null;
+    }
+    const usernameData = usernameSnap.data();
+    if (usernameData.uid !== uid) {
+      return null;
+    }
+
+    const displayName =
+      typeof deviceData.displayName === 'string' && deviceData.displayName.trim()
+        ? deviceData.displayName.trim()
+        : typeof usernameData.displayName === 'string' && usernameData.displayName.trim()
+          ? usernameData.displayName.trim()
+          : handle;
+
+    const { publicKeyJwk } = await generateAndStoreKeyPair();
+    await updateDoc(usernameRef, { publicKeyJwk });
+
+    const profile: RegistryUser = {
+      uid,
+      userId: handle,
+      displayName,
+      publicKeyJwk,
+    };
+    saveProfileToStorage(profile);
+    saveRecoveryKeyToStorage({ handle, email: creds.email, secret: creds.secret });
+    void writeRecoveryKeyFileSilently({ handle, email: creds.email, secret: creds.secret });
+    return profile;
+  } catch {
+    return null;
+  }
+}
+
 export async function claimUniqueHandle(
   handle: string,
   displayName: string,
 ): Promise<RegistryUser> {
   const normalized = normalizeHandle(handle);
   const cleanDisplayName = displayName.trim() || normalized;
-  const [uid, { publicKeyJwk }] = await Promise.all([
-    ensureAnonymousAuth(),
-    getOrCreateKeyPair(),
-  ]);
-
+  const auth = getFirebaseAuth();
   const db = getFirestoreDb();
-  if (!db) {
+
+  if (!db || !auth) {
+    const [uid, { publicKeyJwk }] = await Promise.all([
+      ensureAnonymousAuth(),
+      getOrCreateKeyPair(),
+    ]);
     return {
       uid,
       userId: normalized,
@@ -241,19 +511,37 @@ export async function claimUniqueHandle(
     };
   }
 
-  const ref = doc(db, USERNAMES_COLLECTION, normalized);
+  const creds = await getDeviceCredentials();
+  const [uid, { publicKeyJwk }] = await Promise.all([
+    signInOrCreateDeviceUser(auth, creds),
+    getOrCreateKeyPair(),
+  ]);
+
+  const usernameRef = doc(db, USERNAMES_COLLECTION, normalized);
+  const deviceRef = doc(db, DEVICES_COLLECTION, uid);
   await runTransaction(db, async (tx) => {
-    const existing = await tx.get(ref);
+    const existing = await tx.get(usernameRef);
     if (existing.exists()) {
       throw new Error('This User ID is already taken');
     }
-    tx.set(ref, {
+    tx.set(usernameRef, {
       uid,
       publicKeyJwk,
       displayName: cleanDisplayName,
       createdAt: serverTimestamp(),
     });
+    tx.set(deviceRef, {
+      handle: normalized,
+      displayName: cleanDisplayName,
+      updatedAt: serverTimestamp(),
+    });
   });
+
+  const recovery = { handle: normalized, email: creds.email, secret: creds.secret };
+  saveRecoveryKeyToStorage(recovery);
+  if (Capacitor.isNativePlatform()) {
+    await writeRecoveryKeyFileSilently(recovery);
+  }
 
   return {
     uid,
@@ -261,6 +549,212 @@ export async function claimUniqueHandle(
     displayName: cleanDisplayName,
     publicKeyJwk,
   };
+}
+
+export async function downloadRecoveryKeyFile(): Promise<boolean> {
+  const recovery = readRecoveryKeyFromStorage();
+  if (!recovery) {
+    throw new Error('No recovery key found on this device');
+  }
+
+  const fileName = `${recovery.handle}.docbeamkey`;
+  const content = JSON.stringify(
+    {
+      version: 1,
+      handle: recovery.handle,
+      email: recovery.email,
+      secret: recovery.secret,
+    },
+    null,
+    2,
+  );
+
+  if (Capacitor.isNativePlatform()) {
+    let writtenUri: string | null = null;
+    try {
+      const result = await Filesystem.writeFile({
+        path: `DocBeam/${fileName}`,
+        data: content,
+        directory: Directory.Documents,
+        encoding: Encoding.UTF8,
+        recursive: true,
+      });
+      writtenUri = result.uri;
+    } catch {
+      const fallback = await Filesystem.writeFile({
+        path: fileName,
+        data: content,
+        directory: Directory.Cache,
+        encoding: Encoding.UTF8,
+      });
+      writtenUri = fallback.uri;
+    }
+
+    if (writtenUri) {
+      try {
+        await Share.share({
+          title: fileName,
+          files: [writtenUri],
+          dialogTitle: fileName,
+        });
+      } catch {
+        // User dismissed share sheet; file is already saved.
+      }
+    }
+    return true;
+  }
+
+  const blob = new Blob([content], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return true;
+}
+
+export async function restoreFromKeyFile(jsonText: string): Promise<RegistryUser> {
+  let parsed: Partial<RecoveryKeyData>;
+  try {
+    parsed = JSON.parse(jsonText) as Partial<RecoveryKeyData>;
+  } catch {
+    throw new Error('Invalid .docbeamkey file');
+  }
+
+  if (
+    (parsed.version !== undefined && parsed.version !== 1) ||
+    typeof parsed.handle !== 'string' ||
+    typeof parsed.email !== 'string' ||
+    typeof parsed.secret !== 'string' ||
+    !parsed.email.trim() ||
+    !parsed.secret.trim()
+  ) {
+    throw new Error('Invalid .docbeamkey file');
+  }
+
+  const handle = normalizeHandle(parsed.handle);
+  const email = parsed.email.trim();
+  const secret = parsed.secret.trim();
+
+  const auth = getFirebaseAuth();
+  const db = getFirestoreDb();
+  if (!auth || !db) {
+    throw new Error('Registry is not configured');
+  }
+
+  const credential = await signInWithEmailAndPassword(auth, email, secret);
+  const uid = credential.user.uid;
+
+  const usernameRef = doc(db, USERNAMES_COLLECTION, handle);
+  const usernameSnap = await getDoc(usernameRef);
+  if (!usernameSnap.exists()) {
+    throw new Error('This User ID no longer exists');
+  }
+  const usernameData = usernameSnap.data();
+  if (usernameData.uid !== uid) {
+    throw new Error('Recovery key does not match this User ID');
+  }
+
+  const displayName =
+    typeof usernameData.displayName === 'string' && usernameData.displayName.trim()
+      ? usernameData.displayName.trim()
+      : handle;
+
+  const { publicKeyJwk } = await generateAndStoreKeyPair();
+  await updateDoc(usernameRef, { publicKeyJwk });
+
+  try {
+    await setDoc(
+      doc(db, DEVICES_COLLECTION, uid),
+      {
+        handle,
+        displayName,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+  } catch {
+    // Non-fatal: username public key is already refreshed.
+  }
+
+  const profile: RegistryUser = {
+    uid,
+    userId: handle,
+    displayName,
+    publicKeyJwk,
+  };
+  saveProfileToStorage(profile);
+  const recovery = { handle, email, secret };
+  saveRecoveryKeyToStorage(recovery);
+  if (Capacitor.isNativePlatform()) {
+    void writeRecoveryKeyFileSilently(recovery);
+  }
+  return profile;
+}
+
+export async function deleteMyUserId(handle: string): Promise<void> {
+  const normalized = handle.trim().replace(/^@+/, '').toLowerCase();
+  const auth = getFirebaseAuth();
+  const db = getFirestoreDb();
+
+  if (auth && db) {
+    let uid = auth.currentUser?.uid ?? null;
+    if (!uid) {
+      const recovery = readRecoveryKeyFromStorage();
+      if (recovery) {
+        try {
+          const res = await signInWithEmailAndPassword(auth, recovery.email, recovery.secret);
+          uid = res.user.uid;
+        } catch {
+          // Ignore sign-in fallback error.
+        }
+      }
+    }
+    if (!uid) {
+      try {
+        const creds = await getDeviceCredentials();
+        const res = await signInWithEmailAndPassword(auth, creds.email, creds.secret);
+        uid = res.user.uid;
+      } catch {
+        // Ignore sign-in fallback error.
+      }
+    }
+
+    if (uid) {
+      if (HANDLE_REGEX.test(normalized)) {
+        const usernameRef = doc(db, USERNAMES_COLLECTION, normalized);
+        const snap = await getDoc(usernameRef);
+        if (snap.exists() && snap.data().uid === uid) {
+          await deleteDoc(usernameRef);
+        }
+      }
+      try {
+        await deleteDoc(doc(db, DEVICES_COLLECTION, uid));
+      } catch {
+        // Ignore if device doc does not exist.
+      }
+    }
+  }
+
+  try {
+    localStorage.removeItem(PROFILE_STORAGE_KEY);
+    localStorage.removeItem(KEYPAIR_STORAGE_KEY);
+    localStorage.removeItem(RECOVERY_KEY_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors.
+  }
+  cachedKeyPairPromise = null;
+
+  if (auth) {
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore sign-out errors.
+    }
+  }
 }
 
 export async function lookupUser(handle: string): Promise<RegistryUser | null> {

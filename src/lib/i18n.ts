@@ -199,6 +199,17 @@ export interface Strings {
   pressBackAgainExit: string;
   userNotFound: string;
   lookingUpUser: string;
+  // Backup, recovery & delete ID
+  restoreFromKeyFileBtn: string;
+  restoreKeyFileFailed: string;
+  restoringAccount: string;
+  backupKeyFileBtn: string;
+  backupKeyFileSaved: string;
+  backupKeyFileFailed: string;
+  deleteUserIdBtn: string;
+  deleteUserIdConfirm: string;
+  confirmDeleteBtn: string;
+  deletingUserId: string;
 }
 
 const en: Strings = {
@@ -373,6 +384,16 @@ const en: Strings = {
   pressBackAgainExit: 'Press back again to exit',
   userNotFound: 'User ID not found',
   lookingUpUser: 'Looking up…',
+  restoreFromKeyFileBtn: 'Already have a User ID? Restore from Key File',
+  restoreKeyFileFailed: 'Could not restore from this key file.',
+  restoringAccount: 'Restoring…',
+  backupKeyFileBtn: 'Backup Key File (.docbeamkey)',
+  backupKeyFileSaved: 'Key file saved',
+  backupKeyFileFailed: 'Could not save key file.',
+  deleteUserIdBtn: 'Delete My User ID',
+  deleteUserIdConfirm: 'This permanently deletes your @userid from the directory and signs out this device.',
+  confirmDeleteBtn: 'Delete ID',
+  deletingUserId: 'Deleting…',
 };
 
 const hi: Strings = {
@@ -547,6 +568,16 @@ const hi: Strings = {
   pressBackAgainExit: 'बाहर निकलने के लिए फिर बैक दबाएं',
   userNotFound: 'User ID नहीं मिली',
   lookingUpUser: 'खोजा जा रहा है…',
+  restoreFromKeyFileBtn: 'पहले से User ID है? की फ़ाइल से रीस्टोर करें',
+  restoreKeyFileFailed: 'इस की फ़ाइल से रीस्टोर नहीं हो सका।',
+  restoringAccount: 'रीस्टोर हो रहा है…',
+  backupKeyFileBtn: 'बैकअप की फ़ाइल (.docbeamkey)',
+  backupKeyFileSaved: 'की फ़ाइल सहेजी गई',
+  backupKeyFileFailed: 'की फ़ाइल सहेजी नहीं जा सकी।',
+  deleteUserIdBtn: 'मेरी User ID हटाएं',
+  deleteUserIdConfirm: 'यह आपकी @userid को स्थायी रूप से हटा देगा और इस डिवाइस से साइन आउट कर देगा।',
+  confirmDeleteBtn: 'ID हटाएं',
+  deletingUserId: 'हटाया जा रहा है…',
 };
 
 const mr: Strings = {
@@ -721,6 +752,16 @@ const mr: Strings = {
   pressBackAgainExit: 'बाहेर पडण्यासाठी पुन्हा बॅक दाबा',
   userNotFound: 'User ID सापडला नाही',
   lookingUpUser: 'शोधत आहे…',
+  restoreFromKeyFileBtn: 'आधीच User ID आहे? की फाइलमधून रिस्टोअर करा',
+  restoreKeyFileFailed: 'या की फाइलमधून रिस्टोअर करता आले नाही.',
+  restoringAccount: 'रिस्टोअर होत आहे…',
+  backupKeyFileBtn: 'बॅकअप की फाइल (.docbeamkey)',
+  backupKeyFileSaved: 'की फाइल जतन झाली',
+  backupKeyFileFailed: 'की फाइल जतन करता आली नाही.',
+  deleteUserIdBtn: 'माझा User ID हटवा',
+  deleteUserIdConfirm: 'यामुळे तुमचा @userid कायमचा हटवला जाईल आणि या डिव्हाइसवरून साइन आउट होईल.',
+  confirmDeleteBtn: 'ID हटवा',
+  deletingUserId: 'हटवत आहे…',
 };
 
 const bn: Strings = {
@@ -895,6 +936,16 @@ const bn: Strings = {
   pressBackAgainExit: 'বের হতে আবার ব্যাক চাপুন',
   userNotFound: 'User ID পাওয়া যায়নি',
   lookingUpUser: 'খোঁজা হচ্ছে…',
+  restoreFromKeyFileBtn: 'আগে থেকেই User ID আছে? কি ফাইল থেকে রিস্টোর করুন',
+  restoreKeyFileFailed: 'এই কি ফাইল থেকে রিস্টোর করা যায়নি।',
+  restoringAccount: 'রিস্টোর হচ্ছে…',
+  backupKeyFileBtn: 'ব্যাকআপ কি ফাইল (.docbeamkey)',
+  backupKeyFileSaved: 'কি ফাইল সংরক্ষিত',
+  backupKeyFileFailed: 'কি ফাইল সংরক্ষণ করা যায়নি।',
+  deleteUserIdBtn: 'আমার User ID মুছুন',
+  deleteUserIdConfirm: 'এটি আপনার @userid স্থায়ীভাবে মুছে ফেলবে এবং এই ডিভাইস থেকে সাইন আউট করবে।',
+  confirmDeleteBtn: 'ID মুছুন',
+  deletingUserId: 'মুছে ফেলা হচ্ছে…',
 };
 
 const ta: Strings = {
@@ -1069,6 +1120,16 @@ const ta: Strings = {
   pressBackAgainExit: 'வெளியேற மீண்டும் பின் செல்ல அழுத்தவும்',
   userNotFound: 'User ID காணப்படவில்லை',
   lookingUpUser: 'தேடுகிறது…',
+  restoreFromKeyFileBtn: 'ஏற்கனவே User ID உள்ளதா? கீ கோப்பிலிருந்து மீட்டெடுக்கவும்',
+  restoreKeyFileFailed: 'இந்த கீ கோப்பிலிருந்து மீட்டெடுக்க முடியவில்லை.',
+  restoringAccount: 'மீட்டெடுக்கிறது…',
+  backupKeyFileBtn: 'காப்பு கீ கோப்பு (.docbeamkey)',
+  backupKeyFileSaved: 'கீ கோப்பு சேமிக்கப்பட்டது',
+  backupKeyFileFailed: 'கீ கோப்பைச் சேமிக்க முடியவில்லை.',
+  deleteUserIdBtn: 'என் User ID-ஐ நீக்கு',
+  deleteUserIdConfirm: 'இது உங்கள் @userid-ஐ நிரந்தரமாக நீக்கி இந்தச் சாதனத்திலிருந்து வெளியேற்றும்.',
+  confirmDeleteBtn: 'ID நீக்கு',
+  deletingUserId: 'நீக்குகிறது…',
 };
 
 const te: Strings = {
@@ -1243,6 +1304,16 @@ const te: Strings = {
   pressBackAgainExit: 'నిష్క్రమించడానికి మళ్ళీ బ్యాక్ నొక్కండి',
   userNotFound: 'User ID కనుగొనబడలేదు',
   lookingUpUser: 'వెతుకుతోంది…',
+  restoreFromKeyFileBtn: 'ఇప్పటికే User ID ఉందా? కీ ఫైల్ నుండి పునరుద్ధరించండి',
+  restoreKeyFileFailed: 'ఈ కీ ఫైల్ నుండి పునరుద్ధరించలేకపోయాము.',
+  restoringAccount: 'పునరుద్ధరిస్తోంది…',
+  backupKeyFileBtn: 'బ్యాకప్ కీ ఫైల్ (.docbeamkey)',
+  backupKeyFileSaved: 'కీ ఫైల్ సేవ్ అయింది',
+  backupKeyFileFailed: 'కీ ఫైల్ సేవ్ చేయలేకపోయాము.',
+  deleteUserIdBtn: 'నా User ID తొలగించు',
+  deleteUserIdConfirm: 'ఇది మీ @userid ని శాశ్వతంగా తొలగించి ఈ పరికరం నుండి సైన్ అవుట్ చేస్తుంది.',
+  confirmDeleteBtn: 'ID తొలగించు',
+  deletingUserId: 'తొలగిస్తోంది…',
 };
 
 export const TRANSLATIONS: Record<LangCode, Strings> = { en, hi, mr, bn, ta, te };

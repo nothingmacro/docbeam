@@ -1,8 +1,11 @@
+import { useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
   BadgeCheck,
   Inbox,
+  KeyRound,
+  Loader2,
   QrCode,
   Send,
   Settings,
@@ -51,6 +54,8 @@ interface HomeScreenProps {
   onNameChange: (name: string) => void;
   onPublicUrlChange: (url: string) => void;
   onTurnUrlChange: (url: string) => void;
+  onBackupKeyFile: () => Promise<void>;
+  onDeleteUserId: () => Promise<void>;
   onAcceptOffer: (offer: OfferMessage) => void;
   onDismissOffer: (sessionCode: string) => void;
   onSaveQuarantinedFile: (file: CompletedFile) => Promise<void>;
@@ -81,6 +86,8 @@ export function HomeScreen({
   onNameChange,
   onPublicUrlChange,
   onTurnUrlChange,
+  onBackupKeyFile,
+  onDeleteUserId,
   onAcceptOffer,
   onDismissOffer,
   onSaveQuarantinedFile,
@@ -92,6 +99,38 @@ export function HomeScreen({
   onChooseSend,
   onChooseReceive,
 }: HomeScreenProps) {
+  const [backupState, setBackupState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState<boolean>(false);
+  const [deletingId, setDeletingId] = useState<boolean>(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const handleBackupClick = async () => {
+    if (backupState === 'saving') return;
+    setBackupState('saving');
+    setBackupError(null);
+    try {
+      await onBackupKeyFile();
+      setBackupState('saved');
+      window.setTimeout(() => setBackupState('idle'), 2400);
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : t.backupKeyFileFailed);
+      setBackupState('error');
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (deletingId) return;
+    setDeletingId(true);
+    setDeleteError(null);
+    try {
+      await onDeleteUserId();
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : t.deleteUserIdBtn);
+      setDeletingId(false);
+    }
+  };
+
   const pill =
     inboxStatus === 'online'
       ? { label: t.statusReady, dot: 'bg-[#15803D]', style: 'bg-[#F0FDF4] text-[#15803D]' }
@@ -141,7 +180,7 @@ export function HomeScreen({
           </div>
 
           {settingsOpen && (
-            <div className="absolute top-13 right-0 z-20 w-76 rounded-2xl border border-[#E5E0D8] bg-white p-3.5 shadow-lg">
+            <div className="absolute top-13 right-0 z-20 max-h-[75dvh] w-76 overflow-y-auto rounded-2xl border border-[#E5E0D8] bg-white p-3.5 shadow-lg">
               <div className="mb-3 rounded-xl border border-[#E5E0D8] bg-[#FAF9F6] px-2.5 py-2">
                 <div className="text-[10px] font-semibold tracking-wider text-[#78716C] uppercase">
                   {t.userIdLabel}
@@ -252,6 +291,72 @@ export function HomeScreen({
               <p className="mt-1.5 text-[10px] leading-snug text-[#78716C]">
                 {t.turnRelayUrlHint}
               </p>
+
+              <div className="mt-3 space-y-2 border-t border-[#F0ECE4] pt-3">
+                <button
+                  type="button"
+                  disabled={backupState === 'saving' || deletingId}
+                  onClick={() => void handleBackupClick()}
+                  className="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-[#E5E0D8] bg-[#FAF9F6] px-2.5 text-xs font-semibold text-[#1C1917] transition active:bg-[#EFEBE3] disabled:opacity-50"
+                >
+                  {backupState === 'saving' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#B45309]" />
+                  ) : (
+                    <KeyRound className="h-3.5 w-3.5 text-[#B45309]" />
+                  )}
+                  {backupState === 'saved' ? t.backupKeyFileSaved : t.backupKeyFileBtn}
+                </button>
+                {backupError && (
+                  <p className="text-center text-[10px] font-medium text-[#DC2626]">
+                    {backupError}
+                  </p>
+                )}
+
+                {!confirmDeleteOpen ? (
+                  <button
+                    type="button"
+                    disabled={deletingId}
+                    onClick={() => {
+                      setDeleteError(null);
+                      setConfirmDeleteOpen(true);
+                    }}
+                    className="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-2.5 text-xs font-semibold text-[#DC2626] transition active:bg-[#FEE2E2] disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {t.deleteUserIdBtn}
+                  </button>
+                ) : (
+                  <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] p-2.5">
+                    <p className="text-[10px] leading-snug font-medium text-[#991B1B]">
+                      {t.deleteUserIdConfirm}
+                    </p>
+                    {deleteError && (
+                      <p className="mt-1 text-[10px] font-semibold text-[#B91C1C]">
+                        {deleteError}
+                      </p>
+                    )}
+                    <div className="mt-2 grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={deletingId}
+                        onClick={() => setConfirmDeleteOpen(false)}
+                        className="min-h-8 rounded-md border border-[#E5E0D8] bg-white px-2 text-[11px] font-semibold text-[#57534E] disabled:opacity-50"
+                      >
+                        {t.cancelBtn}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingId}
+                        onClick={() => void handleConfirmDelete()}
+                        className="flex min-h-8 items-center justify-center gap-1 rounded-md bg-[#DC2626] px-2 text-[11px] font-semibold text-white disabled:opacity-50"
+                      >
+                        {deletingId && <Loader2 className="h-3 w-3 animate-spin" />}
+                        {deletingId ? t.deletingUserId : t.confirmDeleteBtn}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </header>
